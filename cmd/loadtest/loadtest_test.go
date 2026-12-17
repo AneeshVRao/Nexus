@@ -95,7 +95,7 @@ func TestRateLimitIsHonoured(t *testing.T) {
 }
 
 func TestRunRejectsBadConfig(t *testing.T) {
-	for _, c := range []Config{{URL: "x", Requests: 0, Workers: 1}, {URL: "x", Requests: 1, Workers: 0}, {URL: "x", Requests: 1, Workers: 1, Rate: -1}} {
+	for _, c := range []Config{{URL: "x", Requests: 0, Workers: 1}, {URL: "x", Requests: 1, Workers: 0}, {URL: "x", Requests: 1, Workers: 1, Rate: -1}, {URL: "x", Requests: 1, Workers: 1, Rate: 2_000_000_000}} {
 		if _, err := Run(c, &bytes.Buffer{}); err == nil {
 			t.Errorf("Run(%+v) returned no error", c)
 		}

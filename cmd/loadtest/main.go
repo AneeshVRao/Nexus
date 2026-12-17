@@ -130,10 +130,14 @@ func (s *Summary) Report(w io.Writer, elapsed time.Duration) error {
 	return err
 }
 
+// maxRate keeps the ticker interval (one second divided by the rate) above
+// zero; anything faster is effectively unlimited anyway.
+const maxRate = 1_000_000
+
 // Run executes the test and prints per-request lines if cfg.Verbose.
 func Run(cfg Config, out io.Writer) (*Summary, error) {
-	if cfg.Requests < 1 || cfg.Workers < 1 || cfg.Rate < 0 {
-		return nil, fmt.Errorf("requests and workers must be at least 1 and rate at least 0 (got %d, %d, %d)", cfg.Requests, cfg.Workers, cfg.Rate)
+	if cfg.Requests < 1 || cfg.Workers < 1 || cfg.Rate < 0 || cfg.Rate > maxRate {
+		return nil, fmt.Errorf("requests and workers must be at least 1 and rate between 0 and %d (got %d, %d, %d)", maxRate, cfg.Requests, cfg.Workers, cfg.Rate)
 	}
 	tr := &http.Transport{MaxIdleConnsPerHost: cfg.Workers}
 	defer tr.CloseIdleConnections()

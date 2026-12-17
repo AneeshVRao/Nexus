@@ -9,10 +9,11 @@ It is a learning project with real tests, not a replacement for NGINX, HAProxy o
 - **Round-robin** across healthy backends, evenly under concurrency.
 - **Active health checks:** an HTTP `GET` to a configurable path on every backend. A 2xx or 3xx passes. A backend goes down after `health-fall` failed probes in a row and comes back after `health-rise` good ones, so one slow probe doesn't flap it. Probes run concurrently, and the first round finishes before Nexus starts serving.
 - **Passive ejection:** a backend that fails `failure-threshold` requests in a row (connection error, timeout, or a 502/503/504 from it) is taken out of rotation until health checks bring it back. Ordinary application errors such as 500 or 501 do not count, and neither do clients that disconnect. Passive ejection never removes more than `max-ejection-percent` of the pool, and never the last healthy backend.
-- **Retries:** a failed `GET`, `HEAD` or `OPTIONS` request without a body is retried on a different backend, up to `max-attempts` backends in total. Other methods are never retried, because the backend may already have acted on them.
-- **Timeouts everywhere:** client header, body, write and idle timeouts; a per-request deadline; backend connect and response-header timeouts. A backend that accepts connections but never answers costs one request a few seconds, then gets ejected.
-- **Forwarding headers you can trust:** client-supplied `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded` are removed and rebuilt from the real connection. The original `Host` header is passed to the backend.
-- **Graceful shutdown** on `SIGINT` or `SIGTERM`: stops accepting, drains in-flight requests up to `shutdown-timeout`, then stops health checks.
+- **Retries:** when a backend can't be reached or doesn't start its response within `upstream-header-timeout`, a `GET`, `HEAD` or `OPTIONS` request without a body is retried on a different backend, up to `max-attempts` backends in total. Other methods are never retried, because the backend may already have acted on them. A response the backend did send, even a 502 or 503, is passed to the client as is. An endpoint that is always slower than `upstream-header-timeout` is tried on several backends and counts against each, so set that timeout above your slowest legitimate response.
+- **Timeouts everywhere:** client header, body, write and idle timeouts; a per-request deadline; backend connect and response-header timeouts. A backend that accepts connections but never answers is ejected after `failure-threshold` timed-out requests (or `health-fall` failed probes), and each of those GETs is retried elsewhere.
+- **Forwarding headers you can trust:** client-supplied `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded` are removed. Nexus sets fresh `X-Forwarded-*` headers from the real connection (it does not add `Forwarded`). The original `Host` header is passed to the backend.
+- **WebSockets and other upgrades** are proxied, and the upgraded connection is not cut off by `request-timeout`. `CONNECT` is refused with 405, and a malformed `Upgrade` header with 400, before any backend is involved.
+- **Graceful shutdown** on `SIGINT` or `SIGTERM`: `/healthz` switches to 503 `draining`, Nexus stops accepting, drains in-flight requests up to `shutdown-timeout`, then stops health checks.
 - **Structured logs** with `log/slog`, as text or JSON, one line per request and one per failed backend attempt.
 - **Admin endpoints** on a separate listener: `/healthz` and Prometheus `/metrics`.
 
@@ -46,12 +47,12 @@ With Docker:
 
 ```bash
 docker build -t nexus .
-docker run --rm -p 8000:8000 -p 9000:9000 \
+docker run --rm -p 8000:8000 -p 127.0.0.1:9000:9000 \
   -e NEXUS_BACKENDS=http://host.docker.internal:8081,http://host.docker.internal:8082 \
   nexus
 ```
 
-The image is about 16 MB, runs as a non-root user and serves the admin endpoints on port 9000.
+The image is about 16 MB, runs as a non-root user and serves the admin endpoints on port 9000. The example publishes that port on localhost only, because `/healthz` and `/metrics` list your backend addresses.
 
 ## Configuration
 
@@ -91,7 +92,7 @@ Nexus refuses to start on an invalid setting and says which one is wrong.
 
 These run only when `-admin-listen` is set. Keep that address private.
 
-- `GET /healthz` returns `200` with JSON listing each backend and whether it is alive, or `503` when no backend is alive.
+- `GET /healthz` returns `200` with JSON listing each backend and whether it is alive. It returns `503` when no backend is alive, or with status `draining` once shutdown has started.
 - `GET /metrics` returns Prometheus text format:
   - `nexus_requests_total{code}`
   - `nexus_request_duration_seconds` (histogram)
@@ -103,9 +104,11 @@ These run only when `-admin-listen` is set. Keep that address private.
 
 | Code | When |
 |---|---|
+| `400` | Malformed `Upgrade` header |
+| `405` | `CONNECT` request |
 | `502` | Every backend it tried failed |
 | `503` | No backend is alive |
-| `504` | The request deadline ran out |
+| `504` | A backend didn't answer in time (`upstream-header-timeout`, or `request-timeout` for the whole request) |
 
 Anything else came from a backend.
 
@@ -128,7 +131,7 @@ internal/metrics/   Prometheus metrics and the admin handler
 ```bash
 gofmt -l .                       # should print nothing
 go vet ./...
-go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+go run honnef.co/go/tools/cmd/staticcheck@latest ./...   # needs a current Go release
 go test -race ./...
 go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 ```
@@ -143,13 +146,24 @@ go run ./cmd/loadtest -url http://localhost:8000 -n 1000 -workers 20
 
 It reports throughput, latency percentiles and status codes. Only 2xx responses count as successes. See [cmd/loadtest/README.md](cmd/loadtest/README.md).
 
+## Performance
+
+One measurement, to show the effect of the keep-alive pool size and not as a general claim. Nexus, three trivial Go backends and the load tester ran on the same 4-vCPU Linux machine; 30,000 GETs from 64 workers, access log off, three runs each:
+
+| `-max-idle-conns-per-host` | Throughput | p50 | p99 |
+|---|---|---|---|
+| 2 (Go's default, used before) | 9,200 to 9,700 req/s | 6.0 ms | 19.3 ms |
+| 64 (now the default) | 15,000 to 16,100 req/s | 3.7 ms | 11.4 ms |
+
+Every request returned 200 in all six runs. Real numbers depend on your backends and network.
+
 ## Limits
 
 - No TLS termination. Put Nexus behind something that terminates TLS, or on a private network.
 - No rate limiting, request body size limit or connection limit.
 - Round-robin only: no weights, least-connections or sticky sessions.
 - Backends are fixed at startup. Changing them needs a restart.
-- No published benchmark yet.
+- Upgraded connections (WebSockets) are bounded only by the client and backend closing them; `idle-timeout` doesn't apply to them.
 
 ## License
 

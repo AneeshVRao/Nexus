@@ -110,13 +110,18 @@ func (a *App) Run(ctx context.Context, ln net.Listener, adminLn net.Listener) er
 	case serveErr = <-errc:
 	}
 
+	a.metrics.StartDraining()
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.cfg.ShutdownTimeout)
 	defer cancel()
 	shutdownErr := a.server.Shutdown(shutdownCtx)
 	a.checker.Stop()
 	if adminLn != nil {
-		// Admin goes last so /healthz and /metrics stay up while draining.
-		shutdownErr = errors.Join(shutdownErr, a.admin.Shutdown(shutdownCtx))
+		// Admin goes last so /healthz (now "draining") and /metrics stay up
+		// while client connections drain. It gets its own short timeout in
+		// case the main drain used all of the shutdown budget.
+		adminCtx, adminCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		shutdownErr = errors.Join(shutdownErr, a.admin.Shutdown(adminCtx))
+		adminCancel()
 	}
 	a.transport.CloseIdleConnections()
 	if shutdownErr != nil {

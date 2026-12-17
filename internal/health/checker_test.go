@@ -160,3 +160,22 @@ func TestStartDecidesInitialStateBeforeReturning(t *testing.T) {
 		t.Fatal("a backend failing its first probe should be out of rotation before traffic starts, whatever Fall is")
 	}
 }
+
+func TestEachProbeOpensAFreshConnection(t *testing.T) {
+	var conns atomic.Int64
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	s.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	s.Start()
+	t.Cleanup(s.Close)
+	c, _ := newChecker(t, []string{s.URL}, Options{})
+	for i := 0; i < 3; i++ {
+		c.CheckOnce(context.Background())
+	}
+	if n := conns.Load(); n != 3 {
+		t.Fatalf("3 probes used %d connections, want 3 (a reused keep-alive connection hides a backend that stopped accepting)", n)
+	}
+}

@@ -71,13 +71,8 @@ func New(p *pool.ServerPool, opts Options) *Checker {
 		pool: p,
 		opts: opts,
 		client: &http.Client{
-			// A fresh connection per probe tests reachability, not a cached
-			// keep-alive connection. Redirects are not followed: a 3xx means
-			// the server is answering.
-			Transport: backend.NewTransport(backend.TransportOptions{
-				DialTimeout:           opts.Timeout,
-				ResponseHeaderTimeout: opts.Timeout,
-			}),
+			Transport: probeTransport(opts.Timeout),
+			// Redirects are not followed: a 3xx means the server is answering.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		ctx:    ctx,
@@ -182,4 +177,16 @@ func singleJoin(base, p string) string {
 		return base + "/" + p
 	}
 	return base + p
+}
+
+// probeTransport opens a fresh connection for every probe, so a probe tests
+// that the backend still accepts connections, not just that an old
+// keep-alive connection is open.
+func probeTransport(timeout time.Duration) *http.Transport {
+	tr := backend.NewTransport(backend.TransportOptions{
+		DialTimeout:           timeout,
+		ResponseHeaderTimeout: timeout,
+	})
+	tr.DisableKeepAlives = true
+	return tr
 }

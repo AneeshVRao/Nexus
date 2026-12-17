@@ -109,3 +109,14 @@ func TestWriteReturnsWriterError(t *testing.T) {
 		t.Fatalf("Write error = %v, want %v", err, errWrite)
 	}
 }
+
+func TestHealthzReportsDrainingDuringShutdown(t *testing.T) {
+	p, _ := testPool(t)
+	m := New(p)
+	h := AdminHandler(p, m)
+	m.StartDraining()
+	code, body := scrape(t, h, "/healthz")
+	if code != http.StatusServiceUnavailable || !strings.Contains(body, `"draining"`) {
+		t.Fatalf("healthz while draining = %d %s, want 503 draining", code, body)
+	}
+}

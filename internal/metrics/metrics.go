@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AneeshVRao/Nexus/internal/backend"
@@ -22,7 +23,8 @@ var buckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 
 // Metrics collects counters. It implements proxy.Observer.
 type Metrics struct {
-	pool *pool.ServerPool
+	pool     *pool.ServerPool
+	draining atomic.Bool
 
 	mu         sync.Mutex
 	byCode     map[int]uint64
@@ -32,6 +34,10 @@ type Metrics struct {
 	durSum     float64
 	durCount   uint64
 }
+
+// StartDraining makes /healthz answer 503 "draining", so load balancers and
+// orchestrators stop sending new traffic while in-flight requests finish.
+func (m *Metrics) StartDraining() { m.draining.Store(true) }
 
 // New returns Metrics that also report backend state from p.
 func New(p *pool.ServerPool) *Metrics {
@@ -140,7 +146,8 @@ func escapeLabel(s string) string {
 }
 
 // AdminHandler serves /metrics and /healthz. /healthz returns 200 while at
-// least one backend is alive and 503 otherwise, with a JSON body.
+// least one backend is alive, and 503 when none is or Nexus is shutting
+// down, with a JSON body.
 func AdminHandler(p *pool.ServerPool, m *Metrics) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
@@ -163,7 +170,10 @@ func AdminHandler(p *pool.ServerPool, m *Metrics) http.Handler {
 		}
 		body.Alive, body.Total = p.Status()
 		code := http.StatusOK
-		if body.Alive == 0 {
+		switch {
+		case m.draining.Load():
+			body.Status, code = "draining", http.StatusServiceUnavailable
+		case body.Alive == 0:
 			body.Status, code = "unavailable", http.StatusServiceUnavailable
 		}
 		w.Header().Set("Content-Type", "application/json")
