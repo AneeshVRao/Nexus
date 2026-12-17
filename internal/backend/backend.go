@@ -48,7 +48,7 @@ func New(rawURL string, transport http.RoundTripper) (*Backend, error) {
 			// ReverseProxy; set fresh ones from the real connection.
 			pr.SetXForwarded()
 		},
-		Transport:      transport,
+		Transport:      upstreamTransport{transport},
 		ErrorHandler:   errorHandler,
 		ModifyResponse: modifyResponse,
 	}
@@ -148,8 +148,32 @@ type Attempt struct {
 	// Err is the error from reaching the backend, if any. When set, the
 	// proxy wrote nothing to the client.
 	Err error
+	// Upstream is true when Err came from the round trip to the backend
+	// (dial, TLS, write, or waiting for headers). Errors ReverseProxy raises
+	// before contacting the backend, such as a malformed Upgrade header, leave
+	// it false: they say nothing about the backend's health.
+	Upstream bool
 	// Status is the upstream response status, if a response arrived.
 	Status int
+}
+
+// SetTransport replaces the transport used to reach the backend, keeping
+// the bookkeeping that tells backend errors apart from request errors.
+func (b *Backend) SetTransport(rt http.RoundTripper) {
+	b.Proxy.Transport = upstreamTransport{rt}
+}
+
+// upstreamTransport marks the attempt when the round trip itself fails.
+type upstreamTransport struct{ rt http.RoundTripper }
+
+func (t upstreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.rt.RoundTrip(req)
+	if err != nil {
+		if a := attemptFrom(req.Context()); a != nil {
+			a.Upstream = true
+		}
+	}
+	return resp, err
 }
 
 type attemptKey struct{}

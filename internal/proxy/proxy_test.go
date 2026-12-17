@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -190,7 +192,7 @@ func TestClientCancellationDoesNotCountAsBackendFailure(t *testing.T) {
 	f := newFixture(t, []string{slow.URL}, pool.Options{FailureThreshold: 1, MaxEjectionPercent: 100}, Options{})
 	// Raise the upstream header timeout above the client's patience.
 	for _, b := range f.backends {
-		b.Proxy.Transport = backend.NewTransport(backend.TransportOptions{DialTimeout: time.Second, ResponseHeaderTimeout: 5 * time.Second})
+		b.SetTransport(backend.NewTransport(backend.TransportOptions{DialTimeout: time.Second, ResponseHeaderTimeout: 5 * time.Second}))
 	}
 	for i := 0; i < 3; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -301,7 +303,7 @@ func TestRequestTimeoutBoundsSlowBodies(t *testing.T) {
 	t.Cleanup(slow.Close)
 	f := newFixture(t, []string{slow.URL}, pool.Options{}, Options{RequestTimeout: 150 * time.Millisecond})
 	for _, b := range f.backends {
-		b.Proxy.Transport = backend.NewTransport(backend.TransportOptions{DialTimeout: time.Second})
+		b.SetTransport(backend.NewTransport(backend.TransportOptions{DialTimeout: time.Second}))
 	}
 	start := time.Now()
 	if resp := do(t, f.lb.Client(), http.MethodGet, f.lb.URL, nil); resp.StatusCode != http.StatusGatewayTimeout {
@@ -339,5 +341,180 @@ func TestAccessLogEscapesNewlinesInPath(t *testing.T) {
 	}
 	if !strings.Contains(out, `status=200`) || !strings.Contains(out, `attempts=1`) {
 		t.Fatalf("access log missing fields: %q", out)
+	}
+}
+
+// --- Review follow-ups: requests that never reach a backend -----------------
+
+// countingServer counts requests that reach it.
+func countingServer(t *testing.T, hits *atomic.Int64) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// rawStatus sends a raw HTTP/1.1 request and returns the status code.
+func rawStatus(t *testing.T, addr, request string) int {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, request); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+func TestMalformedUpgradeIsRejectedWithoutEjecting(t *testing.T) {
+	var hits atomic.Int64
+	var urls []string
+	for i := 0; i < 4; i++ {
+		urls = append(urls, countingServer(t, &hits).URL)
+	}
+	f := newFixture(t, urls, pool.Options{}, Options{})
+	addr := f.lb.Listener.Addr().String()
+	for i := 0; i < 6; i++ {
+		code := rawStatus(t, addr, "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: \xff\r\n\r\n")
+		if code != http.StatusBadRequest {
+			t.Fatalf("malformed upgrade got %d, want 400", code)
+		}
+	}
+	if n := aliveCount(f.pool); n != 4 {
+		t.Fatalf("%d backends alive after malformed upgrades, want 4", n)
+	}
+}
+
+func TestConnectIsRejectedWithoutEjecting(t *testing.T) {
+	var hits atomic.Int64
+	var urls []string
+	for i := 0; i < 4; i++ {
+		urls = append(urls, countingServer(t, &hits).URL)
+	}
+	f := newFixture(t, urls, pool.Options{}, Options{})
+	addr := f.lb.Listener.Addr().String()
+	for i := 0; i < 8; i++ {
+		code := rawStatus(t, addr, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+		if code != http.StatusMethodNotAllowed {
+			t.Fatalf("CONNECT got %d, want 405", code)
+		}
+	}
+	if n := aliveCount(f.pool); n != 4 {
+		t.Fatalf("%d backends alive after CONNECTs, want 4", n)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("CONNECT reached backends %d times", hits.Load())
+	}
+}
+
+// --- Review follow-ups: upgraded connections --------------------------------
+
+// echoUpgradeServer answers an Upgrade request with 101 and then echoes.
+func echoUpgradeServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") != "echo" {
+			_, _ = io.WriteString(w, "plain")
+			return
+		}
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+		_, _ = io.Copy(conn, brw)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func TestUpgradedConnectionOutlivesRequestTimeout(t *testing.T) {
+	f := newFixture(t, []string{echoUpgradeServer(t).URL}, pool.Options{}, Options{RequestTimeout: 150 * time.Millisecond, AccessLog: true})
+	conn, err := net.Dial("tcp", f.lb.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status %d, want 101", resp.StatusCode)
+	}
+	time.Sleep(400 * time.Millisecond) // well past RequestTimeout
+	if _, err := io.WriteString(conn, "ping\n"); err != nil {
+		t.Fatal(err)
+	}
+	line, err := br.ReadString('\n')
+	if err != nil || line != "ping\n" {
+		t.Fatalf("echo after request timeout = %q, %v; want ping", line, err)
+	}
+	_ = conn.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(f.logs.String(), "status=101") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(f.logs.String(), "status=101") {
+		t.Fatalf("access log should record 101: %q", f.logs.String())
+	}
+}
+
+// --- Review follow-ups: a backend that dies mid-response --------------------
+
+// abortingServer sends headers and part of a body, then drops the connection.
+func abortingServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+		_ = conn.Close()
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func TestBackendDyingMidResponseIsLoggedAndCounted(t *testing.T) {
+	f := newFixture(t, []string{abortingServer(t).URL, okServer(t, "ok").URL},
+		pool.Options{FailureThreshold: 1, MaxEjectionPercent: 50}, Options{AccessLog: true})
+	req, _ := http.NewRequest(http.MethodGet, f.lb.URL, nil)
+	if resp, err := f.lb.Client().Do(req); err == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(f.logs.String(), "msg=request") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	logs := f.logs.String()
+	if !strings.Contains(logs, "msg=request") || !strings.Contains(logs, "attempts=1") {
+		t.Fatalf("aborted response not access-logged (once, without retry): %q", logs)
+	}
+	if n := aliveCount(f.pool); n != 1 {
+		t.Fatalf("%d backends alive, want the aborting one ejected", n)
+	}
+	// ReverseProxy's own report of the broken copy goes through our logger.
+	if !strings.Contains(logs, `level=WARN msg="httputil: ReverseProxy read error`) {
+		t.Fatalf("ReverseProxy's error log is not routed to the structured logger: %q", logs)
 	}
 }

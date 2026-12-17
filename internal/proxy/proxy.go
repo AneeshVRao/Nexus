@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/AneeshVRao/Nexus/internal/backend"
@@ -57,27 +58,69 @@ func New(p *pool.ServerPool, opts Options) *Balancer {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	// ReverseProxy logs some failures itself (for example a body copy that
+	// breaks mid-response). Send those through the same structured logger.
+	errLog := slog.NewLogLogger(opts.Logger.Handler(), slog.LevelWarn)
+	for _, b := range p.Backends() {
+		if b.Proxy.ErrorLog == nil {
+			b.Proxy.ErrorLog = errLog
+		}
+	}
 	return &Balancer{pool: p, opts: opts, log: opts.Logger}
 }
 
 func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	rec := &responseRecorder{ResponseWriter: w}
+	w.Header().Set("X-Forwarded-By", "Nexus")
+
+	// Requests that can never be proxied are answered here, so they cannot
+	// be mistaken for backend failures.
+	if r.Method == http.MethodConnect {
+		w.Header().Set("Allow", "GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE")
+		http.Error(rec, "CONNECT is not supported", http.StatusMethodNotAllowed)
+		lb.finish(r, rec.status, nil, 0, start)
+		return
+	}
+	upgrade := isUpgrade(r) && r.Header.Get("Upgrade") != ""
+	if upgrade && !validUpgrade(r.Header.Get("Upgrade")) {
+		http.Error(rec, "invalid Upgrade header", http.StatusBadRequest)
+		lb.finish(r, rec.status, nil, 0, start)
+		return
+	}
+
 	ctx := r.Context()
-	if lb.opts.RequestTimeout > 0 {
+	// An upgraded connection (such as a WebSocket) lives as long as both
+	// ends keep it open, so the per-request deadline does not apply to it.
+	// The handshake is still bounded by the upstream header timeout.
+	if lb.opts.RequestTimeout > 0 && !upgrade {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, lb.opts.RequestTimeout)
 		defer cancel()
 	}
 	retryable := isRetryable(r)
 	tried := make(map[*backend.Backend]bool, lb.opts.MaxAttempts)
-	w.Header().Set("X-Forwarded-By", "Nexus")
 
 	var (
 		lastErr  error
 		lastPeer *backend.Backend
 		attempts int
 	)
+	// ReverseProxy panics with http.ErrAbortHandler when a response breaks
+	// after it has started. Log and count it, then let net/http handle it.
+	defer func() {
+		if v := recover(); v != nil {
+			if v == http.ErrAbortHandler && lastPeer != nil {
+				if r.Context().Err() == nil {
+					lb.reportFailure(lastPeer, errors.New("response aborted mid-body"))
+				}
+				lb.log.Warn("response aborted mid-body", "method", r.Method, "path", r.URL.Path, "backend", lastPeer.URL.String())
+				lb.finish(r, rec.status, lastPeer, attempts, start)
+			}
+			panic(v)
+		}
+	}()
+
 	for attempts < lb.opts.MaxAttempts {
 		peer := lb.pool.NextPeer(tried)
 		if peer == nil {
@@ -99,7 +142,11 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			} else {
 				lb.pool.ReportSuccess(peer)
 			}
-			lb.finish(r, rec.status, peer, attempts, start)
+			status := rec.status
+			if status == 0 && a.Status == http.StatusSwitchingProtocols {
+				status = a.Status
+			}
+			lb.finish(r, status, peer, attempts, start)
 			return
 		}
 		if r.Context().Err() != nil {
@@ -108,6 +155,12 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		lastErr = a.Err
+		if !a.Upstream {
+			// The request failed before reaching the backend, so the
+			// backend is not to blame and another one would fail the same way.
+			lb.log.Warn("request failed before reaching a backend", "method", r.Method, "path", r.URL.Path, "err", a.Err)
+			break
+		}
 		lb.reportFailure(peer, a.Err)
 		retry := !rec.started && retryable && ctx.Err() == nil && attempts < lb.opts.MaxAttempts
 		lb.log.Warn("upstream attempt failed", "method", r.Method, "path", r.URL.Path, "backend", peer.URL.String(), "attempt", attempts, "retrying", retry, "err", a.Err)
@@ -181,6 +234,30 @@ func isRetryable(r *http.Request) bool {
 		return false
 	}
 	return r.Body == nil || r.Body == http.NoBody
+}
+
+// isUpgrade reports whether r asks to switch protocols, such as to a
+// WebSocket. The Connection header is a comma-separated token list.
+func isUpgrade(r *http.Request) bool {
+	for _, v := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validUpgrade mirrors ReverseProxy's own check: a printable ASCII
+// protocol name.
+func validUpgrade(proto string) bool {
+	for i := 0; i < len(proto); i++ {
+		if proto[i] < 0x20 || proto[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // isGatewayStatus reports upstream statuses that suggest the backend (or

@@ -196,3 +196,33 @@ func TestProxyStripsClientForwardedHeadersAndPreservesHost(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAttemptMarksOnlyTransportErrorsAsUpstream(t *testing.T) {
+	boom := errors.New("dial tcp: connection refused")
+	var calls int
+	b, err := New("http://127.0.0.1:1", roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return nil, boom
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var a Attempt
+	req := httptest.NewRequest(http.MethodGet, "/x", nil)
+	b.Proxy.ServeHTTP(httptest.NewRecorder(), req.WithContext(WithAttempt(req.Context(), &a)))
+	if a.Err == nil || !a.Upstream {
+		t.Fatalf("transport error: Err=%v Upstream=%v, want an upstream error", a.Err, a.Upstream)
+	}
+
+	// ReverseProxy rejects a non-printable Upgrade value before any I/O.
+	var bad Attempt
+	req = httptest.NewRequest(http.MethodGet, "/x", nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "\xff")
+	calls = 0
+	b.Proxy.ServeHTTP(httptest.NewRecorder(), req.WithContext(WithAttempt(req.Context(), &bad)))
+	if bad.Err == nil || bad.Upstream || calls != 0 {
+		t.Fatalf("request error: Err=%v Upstream=%v calls=%d, want a non-upstream error and no backend call", bad.Err, bad.Upstream, calls)
+	}
+}
