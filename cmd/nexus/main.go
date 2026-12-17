@@ -25,11 +25,10 @@ func main() {
 func run() error {
 	cfg, err := config.Load(os.Args[1:], os.LookupEnv)
 	if errors.Is(err, flag.ErrHelp) {
-		config.Usage(os.Stdout)
-		return nil
+		return config.Usage(os.Stdout)
 	}
 	if err != nil {
-		config.Usage(os.Stderr)
+		_ = config.Usage(os.Stderr)
 		return err
 	}
 	log := app.NewLogger(cfg, os.Stderr)

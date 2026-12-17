@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -92,5 +93,19 @@ func TestHealthzReflectsPool(t *testing.T) {
 	bs[1].Eject()
 	if code, _ := scrape(t, h, "/healthz"); code != http.StatusServiceUnavailable {
 		t.Fatalf("with no alive backends healthz = %d, want 503", code)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errWrite }
+
+var errWrite = errors.New("write failed")
+
+func TestWriteReturnsWriterError(t *testing.T) {
+	p, _ := testPool(t)
+	m := New(p)
+	if err := m.Write(failingWriter{}); !errors.Is(err, errWrite) {
+		t.Fatalf("Write error = %v, want %v", err, errWrite)
 	}
 }

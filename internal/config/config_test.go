@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -67,5 +68,17 @@ func TestRejectsInvalidValues(t *testing.T) {
 	}
 	if _, err := Load(nil, env(map[string]string{"NEXUS_HEALTH_INTERVAL": "soon"})); err == nil {
 		t.Error("an unparsable env duration should be an error")
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errWrite }
+
+var errWrite = errors.New("write failed")
+
+func TestUsageReturnsWriterError(t *testing.T) {
+	if err := Usage(failingWriter{}); !errors.Is(err, errWrite) {
+		t.Fatalf("Usage error = %v, want %v", err, errWrite)
 	}
 }

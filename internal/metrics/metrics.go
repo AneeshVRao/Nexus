@@ -3,6 +3,7 @@
 package metrics
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -73,7 +74,8 @@ func (m *Metrics) ObserveEjection(b *backend.Backend) {
 }
 
 // Write writes the Prometheus text exposition format.
-func (m *Metrics) Write(w io.Writer) {
+func (m *Metrics) Write(w io.Writer) error {
+	var buf bytes.Buffer
 	m.mu.Lock()
 	codes := make([]int, 0, len(m.byCode))
 	for c := range m.byCode {
@@ -97,38 +99,40 @@ func (m *Metrics) Write(w io.Writer) {
 	sum, count, retries := m.durSum, m.durCount, m.retries
 	m.mu.Unlock()
 
-	fmt.Fprintln(w, "# HELP nexus_requests_total Client requests by response status (499 = client closed).")
-	fmt.Fprintln(w, "# TYPE nexus_requests_total counter")
+	fmt.Fprintln(&buf, "# HELP nexus_requests_total Client requests by response status (499 = client closed).")
+	fmt.Fprintln(&buf, "# TYPE nexus_requests_total counter")
 	for i, c := range codes {
-		fmt.Fprintf(w, "nexus_requests_total{code=\"%d\"} %d\n", c, byCode[i])
+		fmt.Fprintf(&buf, "nexus_requests_total{code=\"%d\"} %d\n", c, byCode[i])
 	}
-	fmt.Fprintln(w, "# HELP nexus_request_duration_seconds Time to serve a client request, retries included.")
-	fmt.Fprintln(w, "# TYPE nexus_request_duration_seconds histogram")
+	fmt.Fprintln(&buf, "# HELP nexus_request_duration_seconds Time to serve a client request, retries included.")
+	fmt.Fprintln(&buf, "# TYPE nexus_request_duration_seconds histogram")
 	var cum uint64
 	for i, b := range buckets {
 		cum += hits[i]
-		fmt.Fprintf(w, "nexus_request_duration_seconds_bucket{le=\"%g\"} %d\n", b, cum)
+		fmt.Fprintf(&buf, "nexus_request_duration_seconds_bucket{le=\"%g\"} %d\n", b, cum)
 	}
-	fmt.Fprintf(w, "nexus_request_duration_seconds_bucket{le=\"+Inf\"} %d\n", count)
-	fmt.Fprintf(w, "nexus_request_duration_seconds_sum %g\n", sum)
-	fmt.Fprintf(w, "nexus_request_duration_seconds_count %d\n", count)
-	fmt.Fprintln(w, "# HELP nexus_upstream_retries_total Requests re-sent to another backend after a failed attempt.")
-	fmt.Fprintln(w, "# TYPE nexus_upstream_retries_total counter")
-	fmt.Fprintf(w, "nexus_upstream_retries_total %d\n", retries)
-	fmt.Fprintln(w, "# HELP nexus_backend_ejections_total Passive ejections after consecutive failed requests.")
-	fmt.Fprintln(w, "# TYPE nexus_backend_ejections_total counter")
+	fmt.Fprintf(&buf, "nexus_request_duration_seconds_bucket{le=\"+Inf\"} %d\n", count)
+	fmt.Fprintf(&buf, "nexus_request_duration_seconds_sum %g\n", sum)
+	fmt.Fprintf(&buf, "nexus_request_duration_seconds_count %d\n", count)
+	fmt.Fprintln(&buf, "# HELP nexus_upstream_retries_total Requests re-sent to another backend after a failed attempt.")
+	fmt.Fprintln(&buf, "# TYPE nexus_upstream_retries_total counter")
+	fmt.Fprintf(&buf, "nexus_upstream_retries_total %d\n", retries)
+	fmt.Fprintln(&buf, "# HELP nexus_backend_ejections_total Passive ejections after consecutive failed requests.")
+	fmt.Fprintln(&buf, "# TYPE nexus_backend_ejections_total counter")
 	for i, b := range ejected {
-		fmt.Fprintf(w, "nexus_backend_ejections_total{backend=\"%s\"} %d\n", escapeLabel(b), ejCounts[i])
+		fmt.Fprintf(&buf, "nexus_backend_ejections_total{backend=\"%s\"} %d\n", escapeLabel(b), ejCounts[i])
 	}
-	fmt.Fprintln(w, "# HELP nexus_backend_up Whether the backend is in rotation (1) or not (0).")
-	fmt.Fprintln(w, "# TYPE nexus_backend_up gauge")
+	fmt.Fprintln(&buf, "# HELP nexus_backend_up Whether the backend is in rotation (1) or not (0).")
+	fmt.Fprintln(&buf, "# TYPE nexus_backend_up gauge")
 	for _, b := range m.pool.Backends() {
 		up := 0
 		if b.IsAlive() {
 			up = 1
 		}
-		fmt.Fprintf(w, "nexus_backend_up{backend=\"%s\"} %d\n", escapeLabel(b.URL.String()), up)
+		fmt.Fprintf(&buf, "nexus_backend_up{backend=\"%s\"} %d\n", escapeLabel(b.URL.String()), up)
 	}
+	_, err := w.Write(buf.Bytes())
+	return err
 }
 
 func escapeLabel(s string) string {
@@ -141,7 +145,7 @@ func AdminHandler(p *pool.ServerPool, m *Metrics) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		m.Write(w)
+		_ = m.Write(w) // a failed write means the scraper went away; nothing to do
 	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		type be struct {

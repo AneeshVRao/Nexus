@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"io"
@@ -88,42 +89,45 @@ func pct(n, d int) float64 {
 }
 
 // Report prints the summary for a run that took elapsed.
-func (s *Summary) Report(w io.Writer, elapsed time.Duration) {
+func (s *Summary) Report(w io.Writer, elapsed time.Duration) error {
+	var buf bytes.Buffer
 	rps := 0.0
 	if elapsed > 0 {
 		rps = float64(s.Total) / elapsed.Seconds()
 	}
-	fmt.Fprintln(w, "==============================================")
-	fmt.Fprintln(w, "LOAD TEST SUMMARY")
-	fmt.Fprintln(w, "==============================================")
-	fmt.Fprintf(w, "Requests:        %d\n", s.Total)
-	fmt.Fprintf(w, "Successful 2xx:  %d (%.1f%%)\n", s.Success, pct(s.Success, s.Total))
-	fmt.Fprintf(w, "Failed:          %d (%.1f%%)\n", s.Failed, pct(s.Failed, s.Total))
-	fmt.Fprintf(w, "  network errors %d\n", s.Errors)
+	fmt.Fprintln(&buf, "==============================================")
+	fmt.Fprintln(&buf, "LOAD TEST SUMMARY")
+	fmt.Fprintln(&buf, "==============================================")
+	fmt.Fprintf(&buf, "Requests:        %d\n", s.Total)
+	fmt.Fprintf(&buf, "Successful 2xx:  %d (%.1f%%)\n", s.Success, pct(s.Success, s.Total))
+	fmt.Fprintf(&buf, "Failed:          %d (%.1f%%)\n", s.Failed, pct(s.Failed, s.Total))
+	fmt.Fprintf(&buf, "  network errors %d\n", s.Errors)
 	codes := make([]int, 0, len(s.ByStatus))
 	for c := range s.ByStatus {
 		codes = append(codes, c)
 	}
 	sort.Ints(codes)
 	for _, c := range codes {
-		fmt.Fprintf(w, "  status %d:     %d\n", c, s.ByStatus[c])
+		fmt.Fprintf(&buf, "  status %d:     %d\n", c, s.ByStatus[c])
 	}
-	fmt.Fprintf(w, "Duration:        %v\n", elapsed.Round(time.Millisecond))
-	fmt.Fprintf(w, "Throughput:      %.2f req/s (measured)\n", rps)
-	fmt.Fprintf(w, "Latency p50/p90/p99/max: %v / %v / %v / %v\n",
+	fmt.Fprintf(&buf, "Duration:        %v\n", elapsed.Round(time.Millisecond))
+	fmt.Fprintf(&buf, "Throughput:      %.2f req/s (measured)\n", rps)
+	fmt.Fprintf(&buf, "Latency p50/p90/p99/max: %v / %v / %v / %v\n",
 		s.Percentile(50), s.Percentile(90), s.Percentile(99), s.Percentile(100))
 	if len(s.ByBackend) > 0 {
-		fmt.Fprintln(w, "Backend distribution (2xx, needs nexus -expose-backend-header):")
+		fmt.Fprintln(&buf, "Backend distribution (2xx, needs nexus -expose-backend-header):")
 		names := make([]string, 0, len(s.ByBackend))
 		for b := range s.ByBackend {
 			names = append(names, b)
 		}
 		sort.Strings(names)
 		for _, b := range names {
-			fmt.Fprintf(w, "  %-30s %d (%.1f%%)\n", b, s.ByBackend[b], pct(s.ByBackend[b], s.Success))
+			fmt.Fprintf(&buf, "  %-30s %d (%.1f%%)\n", b, s.ByBackend[b], pct(s.ByBackend[b], s.Success))
 		}
 	}
-	fmt.Fprintln(w, "==============================================")
+	fmt.Fprintln(&buf, "==============================================")
+	_, err := w.Write(buf.Bytes())
+	return err
 }
 
 // Run executes the test and prints per-request lines if cfg.Verbose.
@@ -146,9 +150,9 @@ func Run(cfg Config, out io.Writer) (*Summary, error) {
 				r := send(client, cfg.URL)
 				if cfg.Verbose {
 					if r.Err != nil {
-						fmt.Fprintf(out, "[%d] error: %v\n", n, r.Err)
+						_, _ = fmt.Fprintf(out, "[%d] error: %v\n", n, r.Err)
 					} else {
-						fmt.Fprintf(out, "[%d] status=%d backend=%s latency=%v\n", n, r.Status, r.Backend, r.Latency)
+						_, _ = fmt.Fprintf(out, "[%d] status=%d backend=%s latency=%v\n", n, r.Status, r.Backend, r.Latency)
 					}
 				}
 				results <- r
@@ -208,7 +212,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "loadtest:", err)
 		os.Exit(2)
 	}
-	s.Report(os.Stdout, time.Since(start))
+	if err := s.Report(os.Stdout, time.Since(start)); err != nil {
+		fmt.Fprintln(os.Stderr, "loadtest:", err)
+		os.Exit(2)
+	}
 	if s.Failed > 0 {
 		os.Exit(1)
 	}

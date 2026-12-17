@@ -4,6 +4,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -149,15 +150,18 @@ func (c *Config) Validate() error {
 }
 
 // Usage writes the flag list to w.
-func Usage(w io.Writer) {
-	fmt.Fprintln(w, "Usage: nexus [flags]")
-	fmt.Fprintln(w, "Every flag can also be set as an environment variable, e.g. -health-path as NEXUS_HEALTH_PATH.")
-	fmt.Fprintln(w, "Flags win over the environment.")
+func Usage(w io.Writer) error {
+	var buf bytes.Buffer
+	buf.WriteString("Usage: nexus [flags]\n")
+	buf.WriteString("Every flag can also be set as an environment variable, e.g. -health-path as NEXUS_HEALTH_PATH.\n")
+	buf.WriteString("Flags win over the environment.\n")
 	var c Config
 	var b string
 	fs := newFlagSet(&c, &b)
-	fs.SetOutput(w)
+	fs.SetOutput(&buf)
 	fs.PrintDefaults()
+	_, err := w.Write(buf.Bytes())
+	return err
 }
 
 // newFlagSet defines every flag on c; backends receives the raw list.

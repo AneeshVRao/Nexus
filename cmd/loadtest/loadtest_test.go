@@ -32,13 +32,17 @@ func TestReportWithNoSuccessesHasNoNaN(t *testing.T) {
 	var s Summary
 	s.Add(Result{Err: errTest})
 	var buf bytes.Buffer
-	s.Report(&buf, time.Second)
+	if err := s.Report(&buf, time.Second); err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(buf.String(), "NaN") || strings.Contains(buf.String(), "Inf") {
 		t.Fatalf("report contains NaN/Inf:\n%s", buf.String())
 	}
 	var empty Summary
 	buf.Reset()
-	empty.Report(&buf, 0)
+	if err := empty.Report(&buf, 0); err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(buf.String(), "NaN") || strings.Contains(buf.String(), "Inf") {
 		t.Fatalf("empty report contains NaN/Inf:\n%s", buf.String())
 	}
@@ -95,5 +99,16 @@ func TestRunRejectsBadConfig(t *testing.T) {
 		if _, err := Run(c, &bytes.Buffer{}); err == nil {
 			t.Errorf("Run(%+v) returned no error", c)
 		}
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errTest }
+
+func TestReportReturnsWriterError(t *testing.T) {
+	var s Summary
+	if err := s.Report(failingWriter{}, time.Second); !errors.Is(err, errTest) {
+		t.Fatalf("Report error = %v, want %v", err, errTest)
 	}
 }
