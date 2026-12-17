@@ -1,94 +1,181 @@
+// Package backend models one upstream server: its address, the reverse proxy
+// that forwards to it, and its health state.
+//
+// Health state is private. It changes only through RecordFailure,
+// RecordSuccess, Eject and RecordProbe, so passive (traffic) and active
+// (probe) signals follow one set of rules instead of overwriting a shared flag.
 package backend
 
 import (
-	"log"
-	"net"
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"sync"
-	"time"
 )
 
-// Backend represents a backend server
+// Backend is a single upstream server.
 type Backend struct {
-	URL          *url.URL
-	Alive        bool
-	mux          sync.RWMutex
-	ReverseProxy *httputil.ReverseProxy
+	// URL is the validated upstream address.
+	URL *url.URL
+	// Proxy forwards requests to URL. When the request context carries an
+	// *Attempt (see WithAttempt), transport errors are recorded there and
+	// no response is written, so the caller can retry on another backend.
+	Proxy *httputil.ReverseProxy
+
+	mu              sync.RWMutex
+	alive           bool
+	failureStreak   int // consecutive passive failures (real traffic)
+	probeFailStreak int // consecutive failed active probes while alive
+	probeRiseStreak int // consecutive good active probes while down
 }
 
-// SetAlive sets the alive status of the backend in a thread-safe manner
-func (b *Backend) SetAlive(alive bool) {
-	b.mux.Lock()
-	defer b.mux.Unlock()
-	b.Alive = alive
+// New validates rawURL and returns a live backend that forwards through
+// transport. rawURL must be an absolute http or https URL with a host.
+func New(rawURL string, transport http.RoundTripper) (*Backend, error) {
+	u, err := ParseURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	b := &Backend{URL: u, alive: true}
+	b.Proxy = &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(u)
+			// Keep the client's Host header, as NewSingleHostReverseProxy did.
+			pr.Out.Host = pr.In.Host
+			// Inbound Forwarded/X-Forwarded-* headers were already removed by
+			// ReverseProxy; set fresh ones from the real connection.
+			pr.SetXForwarded()
+		},
+		Transport:      transport,
+		ErrorHandler:   errorHandler,
+		ModifyResponse: modifyResponse,
+	}
+	return b, nil
 }
 
-// IsAlive returns whether the backend is alive in a thread-safe manner
+// ParseURL checks that rawURL is an absolute http(s) URL with a host.
+// url.Parse alone accepts strings such as "localhost:8081" that would proxy
+// nowhere sensible.
+func ParseURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("backend %q: %w", rawURL, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("backend %q: scheme must be http or https", rawURL)
+	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("backend %q: missing host", rawURL)
+	}
+	return u, nil
+}
+
+// IsAlive reports whether the backend is in rotation.
 func (b *Backend) IsAlive() bool {
-	b.mux.RLock()
-	defer b.mux.RUnlock()
-	return b.Alive
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.alive
 }
 
-// passiveHealthCheckTransport wraps http.RoundTripper to detect connection failures
-type passiveHealthCheckTransport struct {
-	backend   *Backend
-	transport http.RoundTripper
+// RecordFailure adds one passive failure and returns the current streak of
+// consecutive failures. It never changes liveness by itself; the pool decides
+// whether to Eject, so it can enforce ejection limits.
+func (b *Backend) RecordFailure() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.failureStreak++
+	return b.failureStreak
 }
 
-func (t *passiveHealthCheckTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.transport.RoundTrip(req)
+// RecordSuccess clears the passive failure streak.
+func (b *Backend) RecordSuccess() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.failureStreak = 0
+}
 
-	if err != nil {
-		// Connection error detected - mark backend as down immediately
-		if t.backend.IsAlive() {
-			log.Printf("[PASSIVE] Backend %s failed: %v - marking as DOWN", t.backend.URL.String(), err)
-			t.backend.SetAlive(false)
+// Eject takes the backend out of rotation. It reports whether the backend
+// was alive. An ejected backend returns only through RecordProbe.
+func (b *Backend) Eject() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	was := b.alive
+	b.alive = false
+	b.failureStreak = 0
+	b.probeFailStreak = 0
+	b.probeRiseStreak = 0
+	return was
+}
+
+// RecordProbe applies one active health-check result with hysteresis: an
+// alive backend goes down after fall consecutive failed probes, and a down
+// backend comes back after rise consecutive good probes. It returns the new
+// liveness and whether it changed.
+func (b *Backend) RecordProbe(ok bool, fall, rise int) (alive, changed bool) {
+	fall, rise = max(fall, 1), max(rise, 1)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.alive {
+		if ok {
+			b.probeFailStreak = 0
+			return true, false
 		}
-		return nil, err
+		b.probeFailStreak++
+		if b.probeFailStreak >= fall {
+			b.alive = false
+			b.probeFailStreak, b.probeRiseStreak, b.failureStreak = 0, 0, 0
+			return false, true
+		}
+		return true, false
 	}
-
-	// Check for 5xx errors which might indicate backend issues
-	if resp.StatusCode >= 500 {
-		log.Printf("[PASSIVE] Backend %s returned %d - marking as DOWN", t.backend.URL.String(), resp.StatusCode)
-		t.backend.SetAlive(false)
+	if !ok {
+		b.probeRiseStreak = 0
+		return false, false
 	}
-
-	return resp, nil
+	b.probeRiseStreak++
+	if b.probeRiseStreak >= rise {
+		b.alive = true
+		b.probeFailStreak, b.probeRiseStreak, b.failureStreak = 0, 0, 0
+		return true, true
+	}
+	return false, false
 }
 
-// NewBackend creates a new Backend instance from a URL string
-func NewBackend(urlStr string) (*Backend, error) {
-	parsedURL, err := url.Parse(urlStr)
-	if err != nil {
-		return nil, err
-	}
+// Attempt holds the outcome of one proxied attempt.
+type Attempt struct {
+	// Err is the error from reaching the backend, if any. When set, the
+	// proxy wrote nothing to the client.
+	Err error
+	// Status is the upstream response status, if a response arrived.
+	Status int
+}
 
-	backend := &Backend{
-		URL:          parsedURL,
-		Alive:        true,
-		ReverseProxy: httputil.NewSingleHostReverseProxy(parsedURL),
-	}
+type attemptKey struct{}
 
-	// Create custom transport with passive health checking
-	defaultTransport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   5 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		MaxIdleConns:        100,
-		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: 5 * time.Second,
-	}
+// WithAttempt returns a context that makes Backend.Proxy record its outcome
+// in a instead of writing an error response itself.
+func WithAttempt(ctx context.Context, a *Attempt) context.Context {
+	return context.WithValue(ctx, attemptKey{}, a)
+}
 
-	// Wrap the transport with passive health checking
-	backend.ReverseProxy.Transport = &passiveHealthCheckTransport{
-		backend:   backend,
-		transport: defaultTransport,
-	}
+func attemptFrom(ctx context.Context) *Attempt {
+	a, _ := ctx.Value(attemptKey{}).(*Attempt)
+	return a
+}
 
-	log.Printf("Created backend %s with passive health check enabled", parsedURL.String())
-	return backend, nil
+func errorHandler(w http.ResponseWriter, r *http.Request, err error) {
+	if a := attemptFrom(r.Context()); a != nil {
+		a.Err = err
+		return
+	}
+	w.WriteHeader(http.StatusBadGateway)
+}
+
+func modifyResponse(resp *http.Response) error {
+	if a := attemptFrom(resp.Request.Context()); a != nil {
+		a.Status = resp.StatusCode
+	}
+	return nil
 }

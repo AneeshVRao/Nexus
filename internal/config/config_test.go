@@ -1,0 +1,71 @@
+package config
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func env(m map[string]string) func(string) (string, bool) {
+	return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
+}
+
+func TestDefaults(t *testing.T) {
+	c, err := Load(nil, env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Listen != ":8000" || len(c.Backends) != 3 || c.Backends[0] != "http://localhost:8081" {
+		t.Fatalf("unexpected defaults: %+v", c)
+	}
+	if c.ReadHeaderTimeout <= 0 || c.IdleTimeout <= 0 || c.UpstreamResponseHeaderTimeout <= 0 || c.MaxIdleConnsPerHost < 16 {
+		t.Fatalf("timeouts and pool sizes must be on by default: %+v", c)
+	}
+	if c.ExposeBackendHeader {
+		t.Fatal("backend header must be off by default")
+	}
+}
+
+func TestFlagsOverrideEnvOverrideDefaults(t *testing.T) {
+	e := env(map[string]string{
+		"NEXUS_LISTEN":          ":9000",
+		"NEXUS_BACKENDS":        "http://a:1, http://b:2",
+		"NEXUS_HEALTH_INTERVAL": "3s",
+	})
+	c, err := Load([]string{"-listen", ":9100"}, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Listen != ":9100" {
+		t.Errorf("Listen = %q, want the flag value", c.Listen)
+	}
+	if strings.Join(c.Backends, ",") != "http://a:1,http://b:2" {
+		t.Errorf("Backends = %v, want env value trimmed", c.Backends)
+	}
+	if c.HealthInterval != 3*time.Second {
+		t.Errorf("HealthInterval = %v, want 3s from env", c.HealthInterval)
+	}
+}
+
+func TestRejectsInvalidValues(t *testing.T) {
+	cases := map[string][]string{
+		"bare host:port backend": {"-backends", "localhost:8081"},
+		"empty backend list":     {"-backends", " , "},
+		"duplicate backend":      {"-backends", "http://a:1,http://a:1"},
+		"bad health path":        {"-health-path", "healthz"},
+		"zero fall":              {"-health-fall", "0"},
+		"ejection over 100":      {"-max-ejection-percent", "150"},
+		"negative timeout":       {"-read-header-timeout", "-1s"},
+		"unknown log format":     {"-log-format", "xml"},
+		"zero attempts":          {"-max-attempts", "0"},
+		"unknown flag":           {"-nope"},
+	}
+	for name, args := range cases {
+		if _, err := Load(args, env(nil)); err == nil {
+			t.Errorf("%s: Load(%v) returned no error", name, args)
+		}
+	}
+	if _, err := Load(nil, env(map[string]string{"NEXUS_HEALTH_INTERVAL": "soon"})); err == nil {
+		t.Error("an unparsable env duration should be an error")
+	}
+}

@@ -1,113 +1,104 @@
+// Package pool selects backends round-robin and decides when passive
+// failures may take a backend out of rotation.
 package pool
 
 import (
-	"net/url"
 	"sync"
 	"sync/atomic"
 
 	"github.com/nexus-lb/nexus/internal/backend"
 )
 
-// ServerPool represents a pool of backend servers
+// Options tune passive ejection. Zero values use the defaults.
+type Options struct {
+	// FailureThreshold is how many consecutive failed requests eject a
+	// backend. Default 3.
+	FailureThreshold int
+	// MaxEjectionPercent caps how much of the pool passive failures may
+	// eject (1-100). Default 50. The last alive backend is never ejected
+	// passively, whatever this value is.
+	MaxEjectionPercent int
+}
+
+const (
+	defaultFailureThreshold   = 3
+	defaultMaxEjectionPercent = 50
+)
+
+// ServerPool is a fixed set of backends.
 type ServerPool struct {
 	backends []*backend.Backend
-	current  uint64
-	mux      sync.RWMutex
+	opts     Options
+	next     atomic.Uint64
+	ejectMu  sync.Mutex // serialises ejection decisions so the cap holds
 }
 
-// AddBackend adds a backend to the server pool
-func (s *ServerPool) AddBackend(b *backend.Backend) {
-	s.mux.Lock()
-	defer s.mux.Unlock()
-	s.backends = append(s.backends, b)
-}
-
-// GetPoolSize returns the number of backends in the pool safely
-func (s *ServerPool) GetPoolSize() int {
-	s.mux.RLock()
-	defer s.mux.RUnlock()
-	return len(s.backends)
-}
-
-// NextIndex atomically increments the counter and returns the next index
-func (s *ServerPool) NextIndex() int {
-	s.mux.RLock()
-	poolSize := len(s.backends)
-	s.mux.RUnlock()
-
-	if poolSize == 0 {
-		return 0
+// New returns a pool over backends. The slice is copied.
+func New(backends []*backend.Backend, opts Options) *ServerPool {
+	if opts.FailureThreshold <= 0 {
+		opts.FailureThreshold = defaultFailureThreshold
 	}
-
-	return int(atomic.AddUint64(&s.current, 1) % uint64(poolSize))
+	if opts.MaxEjectionPercent <= 0 || opts.MaxEjectionPercent > 100 {
+		opts.MaxEjectionPercent = defaultMaxEjectionPercent
+	}
+	return &ServerPool{backends: append([]*backend.Backend(nil), backends...), opts: opts}
 }
 
-// GetNextPeer returns the next alive backend using round-robin selection
-func (s *ServerPool) GetNextPeer() *backend.Backend {
-	s.mux.RLock()
-	poolSize := len(s.backends)
-	s.mux.RUnlock()
+// Backends returns a copy of the backend list.
+func (s *ServerPool) Backends() []*backend.Backend {
+	return append([]*backend.Backend(nil), s.backends...)
+}
 
-	if poolSize == 0 {
+// Size returns the number of backends.
+func (s *ServerPool) Size() int { return len(s.backends) }
+
+// NextPeer returns the next alive backend in round-robin order, skipping
+// any backend in exclude. It returns nil if none is eligible.
+func (s *ServerPool) NextPeer(exclude map[*backend.Backend]bool) *backend.Backend {
+	n := uint64(len(s.backends))
+	if n == 0 {
 		return nil
 	}
-
-	// Start from the next index
-	next := s.NextIndex()
-
-	// Try to find an alive backend, starting from next and wrapping around
-	for i := 0; i < poolSize; i++ {
-		idx := (next + i) % poolSize
-
-		s.mux.RLock()
-		backend := s.backends[idx]
-		s.mux.RUnlock()
-
-		if backend.IsAlive() {
-			// Update current index to the selected backend
-			atomic.StoreUint64(&s.current, uint64(idx))
-			return backend
+	start := (s.next.Add(1) - 1) % n
+	for i := uint64(0); i < n; i++ {
+		b := s.backends[(start+i)%n]
+		if b.IsAlive() && !exclude[b] {
+			return b
 		}
 	}
-
-	// No alive backends found
 	return nil
 }
 
-// MarkBackendStatus updates the alive status of a backend by URL
-func (s *ServerPool) MarkBackendStatus(backendURL *url.URL, alive bool) {
-	s.mux.RLock()
-	defer s.mux.RUnlock()
+// ReportSuccess records a successful request to b.
+func (s *ServerPool) ReportSuccess(b *backend.Backend) { b.RecordSuccess() }
 
-	for _, b := range s.backends {
-		if b.URL.String() == backendURL.String() {
-			b.SetAlive(alive)
-			break
-		}
+// ReportFailure records a failed request to b and ejects it once its
+// consecutive failures reach the threshold, unless that would exceed the
+// ejection cap or remove the last alive backend. It reports whether b was
+// ejected by this call.
+func (s *ServerPool) ReportFailure(b *backend.Backend) bool {
+	if b.RecordFailure() < s.opts.FailureThreshold {
+		return false
 	}
+	s.ejectMu.Lock()
+	defer s.ejectMu.Unlock()
+	if !b.IsAlive() {
+		return false
+	}
+	alive, total := s.Status()
+	maxEjected := min(total*s.opts.MaxEjectionPercent/100, total-1)
+	if total-(alive-1) > maxEjected {
+		return false
+	}
+	return b.Eject()
 }
 
-// GetBackends returns a copy of the backends slice for health checking
-func (s *ServerPool) GetBackends() []*backend.Backend {
-	s.mux.RLock()
-	defer s.mux.RUnlock()
-
-	// Return a copy to avoid race conditions
-	backends := make([]*backend.Backend, len(s.backends))
-	copy(backends, s.backends)
-	return backends
-}
-
-// GetPoolStatus returns the current pool status (alive/total backends)
-func (s *ServerPool) GetPoolStatus() (alive, total int) {
-	s.mux.RLock()
-	defer s.mux.RUnlock()
-
-	total = len(s.backends)
+// Status returns how many backends are alive and the pool size.
+func (s *ServerPool) Status() (alive, total int) {
 	for _, b := range s.backends {
 		if b.IsAlive() {
 			alive++
 		}
 	}
-	return alive, total
+	return alive, len(s.backends)
 }
