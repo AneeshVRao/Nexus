@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nexus-lb/nexus/internal/backend"
+	"github.com/AneeshVRao/Nexus/internal/backend"
 )
 
 // Config holds every runtime setting.

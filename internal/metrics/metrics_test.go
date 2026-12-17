@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nexus-lb/nexus/internal/backend"
-	"github.com/nexus-lb/nexus/internal/pool"
+	"github.com/AneeshVRao/Nexus/internal/backend"
+	"github.com/AneeshVRao/Nexus/internal/pool"
 )
 
 func testPool(t *testing.T) (*pool.ServerPool, []*backend.Backend) {

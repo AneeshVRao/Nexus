@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nexus-lb/nexus/internal/config"
+	"github.com/AneeshVRao/Nexus/internal/config"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))

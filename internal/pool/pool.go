@@ -6,7 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/nexus-lb/nexus/internal/backend"
+	"github.com/AneeshVRao/Nexus/internal/backend"
 )
 
 // Options tune passive ejection. Zero values use the defaults.

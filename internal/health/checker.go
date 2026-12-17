@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nexus-lb/nexus/internal/backend"
-	"github.com/nexus-lb/nexus/internal/pool"
+	"github.com/AneeshVRao/Nexus/internal/backend"
+	"github.com/AneeshVRao/Nexus/internal/pool"
 )
 
 // Options configure a Checker. Zero values use the defaults.

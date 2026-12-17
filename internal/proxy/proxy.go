@@ -11,8 +11,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/nexus-lb/nexus/internal/backend"
-	"github.com/nexus-lb/nexus/internal/pool"
+	"github.com/AneeshVRao/Nexus/internal/backend"
+	"github.com/AneeshVRao/Nexus/internal/pool"
 )
 
 // Options configure a Balancer. Zero values use the defaults.

@@ -1,3 +1,3 @@
-module github.com/nexus-lb/nexus
+module github.com/AneeshVRao/Nexus
 
-go 1.25.4
+go 1.25.0

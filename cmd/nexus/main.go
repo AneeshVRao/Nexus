@@ -11,8 +11,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/nexus-lb/nexus/internal/app"
-	"github.com/nexus-lb/nexus/internal/config"
+	"github.com/AneeshVRao/Nexus/internal/app"
+	"github.com/AneeshVRao/Nexus/internal/config"
 )
 
 func main() {

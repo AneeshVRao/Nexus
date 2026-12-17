@@ -12,12 +12,12 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/nexus-lb/nexus/internal/backend"
-	"github.com/nexus-lb/nexus/internal/config"
-	"github.com/nexus-lb/nexus/internal/health"
-	"github.com/nexus-lb/nexus/internal/metrics"
-	"github.com/nexus-lb/nexus/internal/pool"
-	"github.com/nexus-lb/nexus/internal/proxy"
+	"github.com/AneeshVRao/Nexus/internal/backend"
+	"github.com/AneeshVRao/Nexus/internal/config"
+	"github.com/AneeshVRao/Nexus/internal/health"
+	"github.com/AneeshVRao/Nexus/internal/metrics"
+	"github.com/AneeshVRao/Nexus/internal/pool"
+	"github.com/AneeshVRao/Nexus/internal/proxy"
 )
 
 // App is one configured Nexus instance.

@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/nexus-lb/nexus/internal/backend"
+	"github.com/AneeshVRao/Nexus/internal/backend"
 )
 
 func newPool(t *testing.T, n int, opts Options) (*ServerPool, []*backend.Backend) {
