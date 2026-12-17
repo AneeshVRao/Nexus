@@ -9,17 +9,24 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/AneeshVRao/Nexus/internal/backend"
 )
 
+// BackendSpec is one entry of -backends: a URL and its balancing weight.
+type BackendSpec struct {
+	URL    string
+	Weight int
+}
+
 // Config holds every runtime setting.
 type Config struct {
 	Listen      string
 	AdminListen string
-	Backends    []string
+	Backends    []BackendSpec
 
 	HealthPath     string
 	HealthInterval time.Duration
@@ -75,12 +82,39 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (*Config, error)
 	if fs.NArg() > 0 {
 		return nil, fmt.Errorf("unexpected arguments: %v", fs.Args())
 	}
+	var parseErrs []error
 	for _, b := range strings.Split(backends, ",") {
 		if b = strings.TrimSpace(b); b != "" {
-			c.Backends = append(c.Backends, b)
+			spec, err := parseBackendSpec(b)
+			if err != nil {
+				parseErrs = append(parseErrs, err)
+				continue
+			}
+			c.Backends = append(c.Backends, spec)
 		}
 	}
+	if len(parseErrs) > 0 {
+		return nil, errors.Join(parseErrs...)
+	}
 	return c, c.Validate()
+}
+
+// parseBackendSpec reads "url" or "url;weight=N" (N >= 1).
+func parseBackendSpec(s string) (BackendSpec, error) {
+	parts := strings.Split(s, ";")
+	spec := BackendSpec{URL: strings.TrimSpace(parts[0]), Weight: 1}
+	for _, p := range parts[1:] {
+		key, val, ok := strings.Cut(strings.TrimSpace(p), "=")
+		if key != "weight" {
+			return spec, fmt.Errorf("backend %q: unknown parameter %q (only weight is supported)", s, key)
+		}
+		w, err := strconv.Atoi(val)
+		if !ok || err != nil || w < 1 {
+			return spec, fmt.Errorf("backend %q: weight must be a whole number of at least 1, got %q", s, val)
+		}
+		spec.Weight = w
+	}
+	return spec, nil
 }
 
 // EnvName maps a flag name to its environment variable, e.g.
@@ -97,13 +131,16 @@ func (c *Config) Validate() error {
 	}
 	seen := map[string]bool{}
 	for _, b := range c.Backends {
-		u, err := backend.ParseURL(b)
+		u, err := backend.ParseURL(b.URL)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
+		if b.Weight < 1 {
+			errs = append(errs, fmt.Errorf("backend %q: weight must be at least 1, got %d", b.URL, b.Weight))
+		}
 		if seen[u.String()] {
-			errs = append(errs, fmt.Errorf("backend %q listed twice", b))
+			errs = append(errs, fmt.Errorf("backend %q listed twice", b.URL))
 		}
 		seen[u.String()] = true
 	}
@@ -169,7 +206,7 @@ func newFlagSet(c *Config, backends *string) *flag.FlagSet {
 	fs := flag.NewFlagSet("nexus", flag.ContinueOnError)
 	fs.StringVar(&c.Listen, "listen", ":8000", "address for client traffic")
 	fs.StringVar(&c.AdminListen, "admin-listen", "", "address for /healthz and /metrics (empty disables)")
-	fs.StringVar(backends, "backends", "http://localhost:8081,http://localhost:8082,http://localhost:8083", "comma-separated backend URLs")
+	fs.StringVar(backends, "backends", "http://localhost:8081,http://localhost:8082,http://localhost:8083", "comma-separated backend URLs; add ;weight=N to weight one (weighted algorithms only)")
 
 	fs.StringVar(&c.HealthPath, "health-path", "/", "path probed on each backend; 2xx/3xx passes")
 	fs.DurationVar(&c.HealthInterval, "health-interval", 10*time.Second, "time between health-check rounds")

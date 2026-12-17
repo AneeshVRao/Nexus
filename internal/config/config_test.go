@@ -16,7 +16,7 @@ func TestDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Listen != ":8000" || len(c.Backends) != 3 || c.Backends[0] != "http://localhost:8081" {
+	if c.Listen != ":8000" || len(c.Backends) != 3 || c.Backends[0] != (BackendSpec{URL: "http://localhost:8081", Weight: 1}) {
 		t.Fatalf("unexpected defaults: %+v", c)
 	}
 	if c.ReadHeaderTimeout <= 0 || c.IdleTimeout <= 0 || c.UpstreamResponseHeaderTimeout <= 0 || c.MaxIdleConnsPerHost < 16 {
@@ -40,7 +40,7 @@ func TestFlagsOverrideEnvOverrideDefaults(t *testing.T) {
 	if c.Listen != ":9100" {
 		t.Errorf("Listen = %q, want the flag value", c.Listen)
 	}
-	if strings.Join(c.Backends, ",") != "http://a:1,http://b:2" {
+	if strings.Join(urls(c.Backends), ",") != "http://a:1,http://b:2" {
 		t.Errorf("Backends = %v, want env value trimmed", c.Backends)
 	}
 	if c.HealthInterval != 3*time.Second {
@@ -80,5 +80,40 @@ var errWrite = errors.New("write failed")
 func TestUsageReturnsWriterError(t *testing.T) {
 	if err := Usage(failingWriter{}); !errors.Is(err, errWrite) {
 		t.Fatalf("Usage error = %v, want %v", err, errWrite)
+	}
+}
+
+func urls(specs []BackendSpec) []string {
+	out := make([]string, len(specs))
+	for i, s := range specs {
+		out[i] = s.URL
+	}
+	return out
+}
+
+func TestParseBackendsWithWeights(t *testing.T) {
+	c, err := Load([]string{"-backends", "http://a:1;weight=3, http://b:2"}, env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []BackendSpec{{URL: "http://a:1", Weight: 3}, {URL: "http://b:2", Weight: 1}}
+	if len(c.Backends) != len(want) || c.Backends[0] != want[0] || c.Backends[1] != want[1] {
+		t.Fatalf("Backends = %+v, want %+v", c.Backends, want)
+	}
+}
+
+func TestRejectsBadWeights(t *testing.T) {
+	cases := map[string]string{
+		";weight=0":  "weight",
+		";weight=-1": "weight",
+		";weight=x":  "weight",
+		";bogus=1":   "bogus",
+		";weight":    "weight",
+	}
+	for suffix, want := range cases {
+		_, err := Load([]string{"-backends", "http://a:1" + suffix}, env(nil))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want one naming %q", suffix, err, want)
+		}
 	}
 }

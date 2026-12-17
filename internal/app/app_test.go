@@ -23,7 +23,10 @@ func testConfig(t *testing.T, backends ...string) *config.Config {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.Backends = backends
+	c.Backends = nil
+	for _, b := range backends {
+		c.Backends = append(c.Backends, config.BackendSpec{URL: b, Weight: 1})
+	}
 	c.HealthInterval = time.Hour
 	return c
 }
@@ -148,5 +151,18 @@ func TestAdminEndpointsServeHealthAndMetrics(t *testing.T) {
 		if resp.StatusCode != 200 || !strings.Contains(string(body), want) {
 			t.Errorf("%s = %d %q, want it to contain %q", path, resp.StatusCode, body, want)
 		}
+	}
+}
+
+func TestBackendWeightsReachThePool(t *testing.T) {
+	c := testConfig(t, "http://127.0.0.1:1", "http://127.0.0.1:2")
+	c.Backends[0].Weight = 4
+	a, err := New(c, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs := a.pool.Backends()
+	if bs[0].Weight != 4 || bs[1].Weight != 1 {
+		t.Fatalf("weights = %d,%d, want 4,1", bs[0].Weight, bs[1].Weight)
 	}
 }

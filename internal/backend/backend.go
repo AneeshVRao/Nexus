@@ -23,6 +23,9 @@ type Backend struct {
 	// *Attempt (see WithAttempt), transport errors are recorded there and
 	// no response is written, so the caller can retry on another backend.
 	Proxy *httputil.ReverseProxy
+	// Weight is the backend's share for weighted algorithms (at least 1).
+	// Set it before the backend serves traffic; it is not changed after.
+	Weight int
 
 	mu              sync.RWMutex
 	alive           bool
@@ -38,7 +41,7 @@ func New(rawURL string, transport http.RoundTripper) (*Backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &Backend{URL: u, alive: true}
+	b := &Backend{URL: u, Weight: 1, alive: true}
 	b.Proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(u)

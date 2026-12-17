@@ -40,11 +40,12 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
 	})
 	var bs []*backend.Backend
-	for _, raw := range cfg.Backends {
-		b, err := backend.New(raw, tr)
+	for _, spec := range cfg.Backends {
+		b, err := backend.New(spec.URL, tr)
 		if err != nil {
 			return nil, err
 		}
+		b.Weight = spec.Weight
 		bs = append(bs, b)
 	}
 	p := pool.New(bs, pool.Options{FailureThreshold: cfg.FailureThreshold, MaxEjectionPercent: cfg.MaxEjectionPercent})
