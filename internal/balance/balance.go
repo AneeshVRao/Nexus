@@ -53,6 +53,7 @@ const DefaultDecay = 10 * time.Second
 var constructors = map[string]func([]*backend.Backend, Options) Picker{
 	"round-robin":          func([]*backend.Backend, Options) Picker { return &roundRobin{} },
 	"least-requests":       newLeastRequests,
+	"p2c-ewma":             newP2CEWMA,
 	"weighted-round-robin": newWeightedRoundRobin,
 }
 
