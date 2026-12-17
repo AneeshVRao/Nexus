@@ -28,6 +28,8 @@ jobs:
         run: go test -race -count=1 ./...
       - name: build
         run: go build ./cmd/...
+      - name: lab smoke run
+        run: go run ./cmd/nexuslab -requests 500 -workers 16 -runs 1
 
   # Linters and the vulnerability check need a current toolchain.
   lint:
