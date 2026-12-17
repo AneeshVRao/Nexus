@@ -102,7 +102,7 @@ Pick one with `-lb-algorithm`. All four skip backends that are down or ejected.
 | `least-requests` | The backend with the fewest requests in flight; ties broken at random. | Requests that vary a lot in how long they take. |
 | `p2c-ewma` | Two backends at random, then the one with the lower latency estimate × (requests in flight + 1). The estimate jumps to a slow sample and fades over about 10 s, as in Finagle and Linkerd. | Pools where a backend can turn slow. Ignores weights. |
 
-`docs/benchmarks.md` compares them with `cmd/nexuslab`. In short: with one backend answering in 100 ms, `p2c-ewma` kept p99 at 10 ms and served 4.9 times the requests of round-robin, whose p99 was 102 ms; with healthy backends all four were within noise of each other. Round-robin stays the default so existing setups behave the same; switch with `-lb-algorithm p2c-ewma`.
+`docs/benchmarks.md` compares them with `cmd/nexuslab`. In short: with one backend answering in 100 ms, `p2c-ewma` sent it under 1% of requests (round-robin sends it a third) and served five times as many requests per second; with healthy backends all four were within noise of each other. Round-robin stays the default so existing setups behave the same; switch with `-lb-algorithm p2c-ewma`.
 
 ## Admin endpoints
 

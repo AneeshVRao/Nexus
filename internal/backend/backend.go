@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"sync"
+	"time"
 )
 
 // Backend is a single upstream server.
@@ -158,6 +159,12 @@ type Attempt struct {
 	Upstream bool
 	// Status is the upstream response status, if a response arrived.
 	Status int
+	// Headers is when the response headers arrived. Time to headers is the
+	// backend's latency; the body's time depends on its size and the client.
+	Headers time.Time
+	// OnResponse, if set, is called as soon as the response headers arrive,
+	// before any body is copied or a connection is upgraded.
+	OnResponse func(status int)
 }
 
 // SetTransport replaces the transport used to reach the backend, keeping
@@ -203,6 +210,10 @@ func errorHandler(w http.ResponseWriter, r *http.Request, err error) {
 func modifyResponse(resp *http.Response) error {
 	if a := attemptFrom(resp.Request.Context()); a != nil {
 		a.Status = resp.StatusCode
+		a.Headers = time.Now()
+		if a.OnResponse != nil {
+			a.OnResponse(resp.StatusCode)
+		}
 	}
 	return nil
 }

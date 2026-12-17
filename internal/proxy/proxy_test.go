@@ -624,3 +624,65 @@ func TestAbortedResponseIsReportedToThePickerAsFailed(t *testing.T) {
 		t.Fatalf("outcomes = %+v, want one failed release with no latency sample", got)
 	}
 }
+
+// --- Review follow-ups: what counts as latency and as load -------------------
+
+// waitOutcomes polls until the picker has heard n outcomes or 2s pass.
+func waitOutcomes(fp *feedbackPicker, n int) []outcome {
+	deadline := time.Now().Add(2 * time.Second)
+	for len(fp.outcomes()) < n && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	return fp.outcomes()
+}
+
+func TestLatencySampleStopsAtResponseHeaders(t *testing.T) {
+	streaming := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		for range 3 {
+			time.Sleep(100 * time.Millisecond)
+			_, _ = io.WriteString(w, "chunk\n")
+			w.(http.Flusher).Flush()
+		}
+	}))
+	t.Cleanup(streaming.Close)
+	fp := &feedbackPicker{}
+	f := newFixture(t, []string{streaming.URL}, pool.Options{Picker: fp}, Options{})
+	resp := do(t, http.DefaultClient, "GET", f.lb.URL, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	got := waitOutcomes(fp, 1)
+	if len(got) != 1 || got[0].failed || got[0].d < 0 || got[0].d > 150*time.Millisecond {
+		t.Fatalf("outcomes = %+v, want one sample under 150ms (time to headers, not the 300ms body)", got)
+	}
+}
+
+func TestUpgradedConnectionIsNotCountedAsLoad(t *testing.T) {
+	fp := &feedbackPicker{}
+	f := newFixture(t, []string{echoUpgradeServer(t).URL}, pool.Options{Picker: fp}, Options{})
+	conn, err := net.Dial("tcp", f.lb.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade = %v, %v; want 101", resp, err)
+	}
+	// The connection is still open: the picker must already have been told.
+	got := waitOutcomes(fp, 1)
+	if len(got) != 1 || got[0].d >= 0 || got[0].failed {
+		t.Fatalf("outcomes while upgraded = %+v, want one release with no sample", got)
+	}
+	_ = conn.Close()
+	time.Sleep(100 * time.Millisecond)
+	if got := fp.outcomes(); len(got) != 1 {
+		t.Fatalf("outcomes after close = %+v, want still exactly one (no double release)", got)
+	}
+}

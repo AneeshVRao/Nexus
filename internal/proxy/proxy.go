@@ -147,9 +147,21 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var a backend.Attempt
 		attemptStart := time.Now()
 		inFlight = peer
+		// An upgraded connection can stay open for hours. It is not load in
+		// the sense the picker means, so release it when the 101 arrives.
+		a.OnResponse = func(status int) {
+			if status == http.StatusSwitchingProtocols {
+				lb.pool.Done(peer, noSample, false)
+				inFlight = nil
+			}
+		}
 		peer.Proxy.ServeHTTP(rec, r.WithContext(backend.WithAttempt(ctx, &a)))
+		released := inFlight == nil
 		inFlight = nil
 		elapsed := time.Since(attemptStart)
+		if !a.Headers.IsZero() {
+			elapsed = a.Headers.Sub(attemptStart) // time to headers, not body
+		}
 
 		if a.Err == nil {
 			failed := isGatewayStatus(a.Status)
@@ -158,10 +170,9 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			} else {
 				lb.pool.ReportSuccess(peer)
 			}
-			if a.Status == http.StatusSwitchingProtocols {
-				elapsed = noSample // a connection's lifetime is not a latency
+			if !released {
+				lb.pool.Done(peer, elapsed, failed)
 			}
-			lb.pool.Done(peer, elapsed, failed)
 			status := rec.status
 			if status == 0 && a.Status == http.StatusSwitchingProtocols {
 				status = a.Status
@@ -171,20 +182,26 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if r.Context().Err() != nil {
 			// The client went away. That says nothing about the backend.
-			lb.pool.Done(peer, noSample, false)
+			if !released {
+				lb.pool.Done(peer, noSample, false)
+			}
 			lb.finish(r, statusClientClosed, peer, attempts, start)
 			return
 		}
 		lastErr = a.Err
 		if !a.Upstream {
-			lb.pool.Done(peer, noSample, false)
+			if !released {
+				lb.pool.Done(peer, noSample, false)
+			}
 			// The request failed before reaching the backend, so the
 			// backend is not to blame and another one would fail the same way.
 			lb.log.Warn("request failed before reaching a backend", "method", r.Method, "path", r.URL.Path, "err", a.Err)
 			break
 		}
 		lb.reportFailure(peer, a.Err)
-		lb.pool.Done(peer, elapsed, true)
+		if !released {
+			lb.pool.Done(peer, elapsed, true)
+		}
 		retry := !rec.started && retryable && ctx.Err() == nil && attempts < lb.opts.MaxAttempts
 		refused := retry && lb.opts.RetryBudget != nil && !lb.opts.RetryBudget.tryRetry()
 		if refused {
