@@ -9,11 +9,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/AneeshVRao/Nexus/internal/backend"
+	"github.com/AneeshVRao/Nexus/internal/balance"
 )
 
 // BackendSpec is one entry of -backends: a URL and its balancing weight.
@@ -33,6 +35,8 @@ type Config struct {
 	HealthTimeout  time.Duration
 	HealthFall     int
 	HealthRise     int
+
+	LBAlgorithm string
 
 	FailureThreshold   int
 	MaxEjectionPercent int
@@ -173,6 +177,9 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("%s must not be negative, got %v", name, d))
 		}
 	}
+	if !slices.Contains(balance.Names(), c.LBAlgorithm) {
+		errs = append(errs, fmt.Errorf("lb-algorithm must be one of %s, got %q", strings.Join(balance.Names(), ", "), c.LBAlgorithm))
+	}
 	switch c.LogFormat {
 	case "text", "json":
 	default:
@@ -213,6 +220,8 @@ func newFlagSet(c *Config, backends *string) *flag.FlagSet {
 	fs.DurationVar(&c.HealthTimeout, "health-timeout", 2*time.Second, "timeout for one probe")
 	fs.IntVar(&c.HealthFall, "health-fall", 2, "consecutive failed probes before a backend goes down")
 	fs.IntVar(&c.HealthRise, "health-rise", 2, "consecutive good probes before a backend comes back")
+
+	fs.StringVar(&c.LBAlgorithm, "lb-algorithm", "round-robin", "balancing algorithm: "+strings.Join(balance.Names(), ", "))
 
 	fs.IntVar(&c.FailureThreshold, "failure-threshold", 3, "consecutive failed requests before passive ejection")
 	fs.IntVar(&c.MaxEjectionPercent, "max-ejection-percent", 50, "most of the pool passive failures may eject (1-100)")

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/AneeshVRao/Nexus/internal/backend"
+	"github.com/AneeshVRao/Nexus/internal/balance"
 	"github.com/AneeshVRao/Nexus/internal/pool"
 )
 
@@ -118,5 +119,44 @@ func TestHealthzReportsDrainingDuringShutdown(t *testing.T) {
 	code, body := scrape(t, h, "/healthz")
 	if code != http.StatusServiceUnavailable || !strings.Contains(body, `"draining"`) {
 		t.Fatalf("healthz while draining = %d %s, want 503 draining", code, body)
+	}
+}
+
+func TestMetricsExposePickerState(t *testing.T) {
+	var bs []*backend.Backend
+	for _, u := range []string{"http://a:1", "http://b:2"} {
+		b, _ := backend.New(u, http.DefaultTransport)
+		bs = append(bs, b)
+	}
+	picker, err := balance.New("p2c-ewma", bs, balance.Options{Now: func() time.Time { return time.Unix(1, 0) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pool.New(bs, pool.Options{Picker: picker})
+	picker.Pick(bs, func(b *backend.Backend) bool { return b == bs[0] })
+	picker.Pick(bs, func(b *backend.Backend) bool { return b == bs[0] })
+	picker.Done(bs[1], 250*time.Millisecond, false)
+
+	_, body := scrape(t, AdminHandler(p, New(p)), "/metrics")
+	for _, want := range []string{
+		`nexus_backend_inflight{backend="http://a:1"} 2`,
+		`nexus_backend_inflight{backend="http://b:2"} 0`,
+		`nexus_backend_latency_ewma_seconds{backend="http://b:2"} 0.25`,
+		"# TYPE nexus_backend_inflight gauge",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics missing %q\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, `nexus_backend_latency_ewma_seconds{backend="http://a:1"}`) {
+		t.Error("a backend with no samples must have no latency series")
+	}
+}
+
+func TestRoundRobinPoolHasNoPickerGauges(t *testing.T) {
+	p, _ := testPool(t)
+	_, body := scrape(t, AdminHandler(p, New(p)), "/metrics")
+	if strings.Contains(body, "nexus_backend_inflight") {
+		t.Error("round-robin tracks no in-flight counts; the gauge must be absent")
 	}
 }

@@ -1,12 +1,12 @@
 # Nexus
 
-Nexus is a small HTTP load balancer written in Go, using only the standard library. It spreads requests across a pool of backends with round-robin, takes failing backends out of rotation, retries safe requests on another backend, and puts backends back once they recover.
+Nexus is a small HTTP load balancer written in Go, using only the standard library. It spreads requests across a pool of backends with a choice of balancing algorithms (round-robin by default, or weighted, least-requests or latency-aware), takes failing backends out of rotation, retries safe requests on another backend, and puts backends back once they recover.
 
 It is a learning project with real tests, not a replacement for NGINX, HAProxy or Envoy. The [Limits](#limits) section says what it does not do yet.
 
 ## What it does
 
-- **Round-robin** across healthy backends, evenly under concurrency.
+- **Balancing algorithms** chosen with `-lb-algorithm`: `round-robin` (default), `weighted-round-robin` (smooth, NGINX-style; give a backend `;weight=N`), `least-requests`, and `p2c-ewma` (power of two choices over a peak-sensitive latency average, as in Finagle and Linkerd).
 - **Active health checks:** an HTTP `GET` to a configurable path on every backend. A 2xx or 3xx passes. A backend goes down after `health-fall` failed probes in a row and comes back after `health-rise` good ones, so one slow probe doesn't flap it. Probes run concurrently, and the first round finishes before Nexus starts serving.
 - **Passive ejection:** a backend that fails `failure-threshold` requests in a row (connection error, timeout, or a 502/503/504 from it) is taken out of rotation until health checks bring it back. Ordinary application errors such as 500 or 501 do not count, and neither do clients that disconnect. Passive ejection never removes more than `max-ejection-percent` of the pool, and never the last healthy backend.
 - **Retries:** when a backend can't be reached or doesn't start its response within `upstream-header-timeout`, a `GET`, `HEAD` or `OPTIONS` request without a body is retried on a different backend, up to `max-attempts` backends in total. Other methods are never retried, because the backend may already have acted on them. A response the backend did send, even a 502 or 503, is passed to the client as is. An endpoint that is always slower than `upstream-header-timeout` is tried on several backends and counts against each, so set that timeout above your slowest legitimate response.
@@ -62,12 +62,13 @@ Every setting is a command-line flag and also an environment variable: `-health-
 |---|---|---|
 | `-listen` | `:8000` | Address for client traffic |
 | `-admin-listen` | empty (off) | Address for `/healthz` and `/metrics` |
-| `-backends` | `http://localhost:8081,…8083` | Comma-separated backend URLs (`http` or `https`) |
+| `-backends` | `http://localhost:8081,…8083` | Comma-separated backend URLs (`http` or `https`); add `;weight=N` (N ≥ 1) for `weighted-round-robin`, e.g. `http://a:8081;weight=3` |
 | `-health-path` | `/` | Path probed on each backend |
 | `-health-interval` | `10s` | Time between probe rounds |
 | `-health-timeout` | `2s` | Timeout for one probe |
 | `-health-fall` | `2` | Failed probes in a row before a backend goes down |
 | `-health-rise` | `2` | Good probes in a row before it comes back |
+| `-lb-algorithm` | `round-robin` | `round-robin`, `weighted-round-robin`, `least-requests` or `p2c-ewma` |
 | `-failure-threshold` | `3` | Failed requests in a row before passive ejection |
 | `-max-ejection-percent` | `50` | Most of the pool passive ejection may remove |
 | `-max-attempts` | `3` | Backends one idempotent request may try |
@@ -99,6 +100,8 @@ These run only when `-admin-listen` is set. Keep that address private.
   - `nexus_upstream_retries_total`
   - `nexus_backend_ejections_total{backend}`
   - `nexus_backend_up{backend}`
+  - `nexus_backend_inflight{backend}` (with `least-requests` and `p2c-ewma`)
+  - `nexus_backend_latency_ewma_seconds{backend}` (with `p2c-ewma`, once a backend has samples)
 
 ## Status codes Nexus itself returns
 
@@ -120,7 +123,8 @@ cmd/loadtest/       load-testing tool (see cmd/loadtest/README.md)
 internal/config/    flags, environment variables, validation
 internal/app/       wires everything together; servers and shutdown
 internal/proxy/     request handling, retries, error codes, access log
-internal/pool/      round-robin selection and passive ejection
+internal/pool/      eligibility and passive ejection
+internal/balance/   balancing algorithms (round-robin, weighted, least-requests, p2c-ewma)
 internal/backend/   one backend: proxy, transport, health state
 internal/health/    active HTTP health checker
 internal/metrics/   Prometheus metrics and the admin handler
@@ -161,7 +165,7 @@ Every request returned 200 in all six runs. Real numbers depend on your backends
 
 - No TLS termination. Put Nexus behind something that terminates TLS, or on a private network.
 - No rate limiting, request body size limit or connection limit.
-- Round-robin only: no weights, least-connections or sticky sessions.
+- No sticky sessions.
 - Backends are fixed at startup. Changing them needs a restart.
 - Upgraded connections (WebSockets) are bounded only by the client and backend closing them; `idle-timeout` doesn't apply to them.
 

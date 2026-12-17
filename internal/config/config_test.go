@@ -117,3 +117,17 @@ func TestRejectsBadWeights(t *testing.T) {
 		}
 	}
 }
+
+func TestLBAlgorithm(t *testing.T) {
+	c, err := Load(nil, env(nil))
+	if err != nil || c.LBAlgorithm != "round-robin" {
+		t.Fatalf("default = %q (err %v), want round-robin", c.LBAlgorithm, err)
+	}
+	c, err = Load(nil, env(map[string]string{"NEXUS_LB_ALGORITHM": "p2c-ewma"}))
+	if err != nil || c.LBAlgorithm != "p2c-ewma" {
+		t.Fatalf("env value = %q (err %v), want p2c-ewma", c.LBAlgorithm, err)
+	}
+	if _, err := Load([]string{"-lb-algorithm", "fastest"}, env(nil)); err == nil || !strings.Contains(err.Error(), "lb-algorithm") {
+		t.Fatalf("err = %v, want one naming lb-algorithm", err)
+	}
+}

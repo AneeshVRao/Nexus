@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AneeshVRao/Nexus/internal/balance"
 	"github.com/AneeshVRao/Nexus/internal/config"
 )
 
@@ -164,5 +165,30 @@ func TestBackendWeightsReachThePool(t *testing.T) {
 	bs := a.pool.Backends()
 	if bs[0].Weight != 4 || bs[1].Weight != 1 {
 		t.Fatalf("weights = %d,%d, want 4,1", bs[0].Weight, bs[1].Weight)
+	}
+}
+
+func TestEveryAlgorithmServesTraffic(t *testing.T) {
+	up1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "one") }))
+	defer up1.Close()
+	up2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "two") }))
+	defer up2.Close()
+	for _, name := range balance.Names() {
+		t.Run(name, func(t *testing.T) {
+			c := testConfig(t, up1.URL, up2.URL)
+			c.LBAlgorithm = name
+			base, _, _ := start(t, c)
+			for i := 0; i < 10; i++ {
+				resp, err := http.Get(base + "/")
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != 200 {
+					t.Fatalf("status %d", resp.StatusCode)
+				}
+			}
+		})
 	}
 }

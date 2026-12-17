@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/AneeshVRao/Nexus/internal/backend"
+	"github.com/AneeshVRao/Nexus/internal/balance"
 	"github.com/AneeshVRao/Nexus/internal/config"
 	"github.com/AneeshVRao/Nexus/internal/health"
 	"github.com/AneeshVRao/Nexus/internal/metrics"
@@ -48,7 +49,11 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		b.Weight = spec.Weight
 		bs = append(bs, b)
 	}
-	p := pool.New(bs, pool.Options{FailureThreshold: cfg.FailureThreshold, MaxEjectionPercent: cfg.MaxEjectionPercent})
+	picker, err := balance.New(cfg.LBAlgorithm, bs, balance.Options{})
+	if err != nil {
+		return nil, err
+	}
+	p := pool.New(bs, pool.Options{FailureThreshold: cfg.FailureThreshold, MaxEjectionPercent: cfg.MaxEjectionPercent, Picker: picker})
 	a := &App{cfg: cfg, log: log, pool: p, transport: tr, metrics: metrics.New(p)}
 	a.checker = health.New(p, health.Options{
 		Interval: cfg.HealthInterval,

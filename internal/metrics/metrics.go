@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/AneeshVRao/Nexus/internal/backend"
+	"github.com/AneeshVRao/Nexus/internal/balance"
 	"github.com/AneeshVRao/Nexus/internal/pool"
 )
 
@@ -137,8 +138,32 @@ func (m *Metrics) Write(w io.Writer) error {
 		}
 		fmt.Fprintf(&buf, "nexus_backend_up{backend=\"%s\"} %d\n", escapeLabel(b.URL.String()), up)
 	}
+	if st, ok := m.pool.Picker().(balance.Stats); ok {
+		writePickerStats(&buf, st, m.pool.Backends())
+	}
 	_, err := w.Write(buf.Bytes())
 	return err
+}
+
+func writePickerStats(buf *bytes.Buffer, st balance.Stats, bs []*backend.Backend) {
+	fmt.Fprintln(buf, "# HELP nexus_backend_inflight Attempts in flight per backend, as the balancing algorithm counts them.")
+	fmt.Fprintln(buf, "# TYPE nexus_backend_inflight gauge")
+	for _, b := range bs {
+		fmt.Fprintf(buf, "nexus_backend_inflight{backend=\"%s\"} %d\n", escapeLabel(b.URL.String()), st.InFlight(b))
+	}
+	var lines []string
+	for _, b := range bs {
+		if d, ok := st.LatencyEstimate(b); ok {
+			lines = append(lines, fmt.Sprintf("nexus_backend_latency_ewma_seconds{backend=\"%s\"} %g\n", escapeLabel(b.URL.String()), d.Seconds()))
+		}
+	}
+	if len(lines) > 0 {
+		fmt.Fprintln(buf, "# HELP nexus_backend_latency_ewma_seconds The balancing algorithm's latency estimate per backend (p2c-ewma).")
+		fmt.Fprintln(buf, "# TYPE nexus_backend_latency_ewma_seconds gauge")
+		for _, l := range lines {
+			buf.WriteString(l)
+		}
+	}
 }
 
 func escapeLabel(s string) string {
