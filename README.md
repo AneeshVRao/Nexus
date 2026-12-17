@@ -1,316 +1,156 @@
-# Nexus Load Balancer
+# Nexus
 
-A production-grade HTTP load balancer written in Go with intelligent health checking, automatic failover, and round-robin distribution.
+Nexus is a small HTTP load balancer written in Go, using only the standard library. It spreads requests across a pool of backends with round-robin, takes failing backends out of rotation, retries safe requests on another backend, and puts backends back once they recover.
 
-## Features
+It is a learning project with real tests, not a replacement for NGINX, HAProxy or Envoy. The [Limits](#limits) section says what it does not do yet.
 
-### Phase 1: Basic Reverse Proxy ✅
-- Single-server HTTP reverse proxy
-- Request forwarding with proper header handling
-- Clean project structure
+## What it does
 
-### Phase 2: Round-Robin Load Balancing ✅
-- Multi-backend server pool
-- Round-robin request distribution
-- Thread-safe backend management
-- Atomic counter for consistent distribution
+- **Round-robin** across healthy backends, evenly under concurrency.
+- **Active health checks:** an HTTP `GET` to a configurable path on every backend. A 2xx or 3xx passes. A backend goes down after `health-fall` failed probes in a row and comes back after `health-rise` good ones, so one slow probe doesn't flap it. Probes run concurrently, and the first round finishes before Nexus starts serving.
+- **Passive ejection:** a backend that fails `failure-threshold` requests in a row (connection error, timeout, or a 502/503/504 from it) is taken out of rotation until health checks bring it back. Ordinary application errors such as 500 or 501 do not count, and neither do clients that disconnect. Passive ejection never removes more than `max-ejection-percent` of the pool, and never the last healthy backend.
+- **Retries:** a failed `GET`, `HEAD` or `OPTIONS` request without a body is retried on a different backend, up to `max-attempts` backends in total. Other methods are never retried, because the backend may already have acted on them.
+- **Timeouts everywhere:** client header, body, write and idle timeouts; a per-request deadline; backend connect and response-header timeouts. A backend that accepts connections but never answers costs one request a few seconds, then gets ejected.
+- **Forwarding headers you can trust:** client-supplied `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded` are removed and rebuilt from the real connection. The original `Host` header is passed to the backend.
+- **Graceful shutdown** on `SIGINT` or `SIGTERM`: stops accepting, drains in-flight requests up to `shutdown-timeout`, then stops health checks.
+- **Structured logs** with `log/slog`, as text or JSON, one line per request and one per failed backend attempt.
+- **Admin endpoints** on a separate listener: `/healthz` and Prometheus `/metrics`.
 
-### Phase 3: Thread Safety & Observability ✅
-- Thread-safe operations with RWMutex
-- Detailed request logging with timestamps
-- Custom response headers:
-  - `X-Forwarded-By: Nexus`
-  - `X-Backend-Server: <backend-url>`
-- Graceful shutdown handling (SIGINT/SIGTERM)
-- Race condition testing support
+## Quick start
 
-### Phase 4: Health Checking ✅
-- **Active Health Checks**: Periodic TCP probes (10s interval, 2s timeout)
-- **Passive Health Checks**: Instant failure detection via custom transport
-- Automatic backend recovery
-- Smart retry logic (max 3 attempts)
-- Zero-downtime failover
-
-## Quick Start
-
-### Prerequisites
-- Go 1.21 or higher
-- 3 backend servers for testing (e.g., Python HTTP servers)
-
-### Installation
+You need Go 1.25 or newer.
 
 ```bash
-# Clone the repository
-git clone https://github.com/YOUR_USERNAME/nexus-lb.git
-cd nexus-lb
-
-# Build
+git clone https://github.com/AneeshVRao/Nexus.git
+cd Nexus
 go build -o nexus ./cmd/nexus
-
-# Run
-./nexus
 ```
 
-### Test with Backend Servers
+Start three test backends, each in its own terminal:
 
 ```bash
-# Terminal 1 - Backend 1
-python -m http.server 8081
-
-# Terminal 2 - Backend 2
-python -m http.server 8082
-
-# Terminal 3 - Backend 3
-python -m http.server 8083
-
-# Terminal 4 - Nexus
-./nexus
-
-# Terminal 5 - Test requests
-curl http://localhost:8000
+python3 -m http.server 8081
+python3 -m http.server 8082
+python3 -m http.server 8083
 ```
 
-## Architecture
+Then start Nexus and send it a request:
 
+```bash
+./nexus -admin-listen :9000
+curl -i http://localhost:8000/
+curl http://localhost:9000/healthz
 ```
-┌─────────────────────────────────────────────────────────┐
-│                     Nexus Load Balancer                  │
-│                                                          │
-│  ┌────────────────────────────────────────────────┐    │
-│  │              Request Handler                    │    │
-│  │  • Logging                                      │    │
-│  │  • Custom Headers                               │    │
-│  │  • Retry Logic (max 3 attempts)                │    │
-│  └─────────────────┬───────────────────────────────┘    │
-│                    │                                      │
-│  ┌─────────────────▼───────────────────────────────┐    │
-│  │            Server Pool (RWMutex)                │    │
-│  │  • Round-Robin Selection                        │    │
-│  │  • Atomic Counter                               │    │
-│  │  • Backend State Management                     │    │
-│  └─────────────────┬───────────────────────────────┘    │
-│                    │                                      │
-│         ┌──────────┼──────────┐                          │
-│         │          │          │                          │
-│    ┌────▼───┐ ┌───▼────┐ ┌──▼─────┐                    │
-│    │Backend │ │Backend │ │Backend │                     │
-│    │  8081  │ │  8082  │ │  8083  │                     │
-│    │        │ │        │ │        │                     │
-│    │ Alive  │ │ Alive  │ │  Down  │                     │
-│    └────┬───┘ └───┬────┘ └────────┘                    │
-│         │         │                                      │
-└─────────┼─────────┼──────────────────────────────────────┘
-          │         │
-    ┌─────▼─────────▼─────┐
-    │   Health Checker    │
-    │                     │
-    │  Active (10s):      │
-    │  • TCP probes       │
-    │  • Recovery detect  │
-    │                     │
-    │  Passive (instant): │
-    │  • Error detection  │
-    │  • Auto-failover    │
-    └─────────────────────┘
+
+With Docker:
+
+```bash
+docker build -t nexus .
+docker run --rm -p 8000:8000 -p 9000:9000 \
+  -e NEXUS_BACKENDS=http://host.docker.internal:8081,http://host.docker.internal:8082 \
+  nexus
 ```
+
+The image is about 16 MB, runs as a non-root user and serves the admin endpoints on port 9000.
 
 ## Configuration
 
-Current configuration (in `cmd/nexus/main.go`):
+Every setting is a command-line flag and also an environment variable: `-health-path` becomes `NEXUS_HEALTH_PATH`. Flags win over the environment. Run `./nexus -h` for the full list.
 
-```go
-const (
-    proxyPort       = ":8000"          // Load balancer port
-    healthInterval  = 10 * time.Second // Active health check interval
-    healthTimeout   = 2 * time.Second  // Health check timeout
-    shutdownTimeout = 30 * time.Second // Graceful shutdown timeout
-    maxRetries      = 3                // Maximum retry attempts
-)
+| Flag | Default | What it does |
+|---|---|---|
+| `-listen` | `:8000` | Address for client traffic |
+| `-admin-listen` | empty (off) | Address for `/healthz` and `/metrics` |
+| `-backends` | `http://localhost:8081,…8083` | Comma-separated backend URLs (`http` or `https`) |
+| `-health-path` | `/` | Path probed on each backend |
+| `-health-interval` | `10s` | Time between probe rounds |
+| `-health-timeout` | `2s` | Timeout for one probe |
+| `-health-fall` | `2` | Failed probes in a row before a backend goes down |
+| `-health-rise` | `2` | Good probes in a row before it comes back |
+| `-failure-threshold` | `3` | Failed requests in a row before passive ejection |
+| `-max-ejection-percent` | `50` | Most of the pool passive ejection may remove |
+| `-max-attempts` | `3` | Backends one idempotent request may try |
+| `-request-timeout` | `60s` | Deadline for one proxied request, retries included |
+| `-read-header-timeout` | `5s` | Time a client has to send its headers |
+| `-read-timeout` | `30s` | Time a client has to send the whole request |
+| `-write-timeout` | `60s` | Time allowed to write a response |
+| `-idle-timeout` | `2m` | Keep-alive idle time per client connection |
+| `-max-header-bytes` | `1048576` | Largest accepted request header block |
+| `-upstream-dial-timeout` | `5s` | Backend connect timeout |
+| `-upstream-header-timeout` | `10s` | Time a backend has to start its response |
+| `-max-idle-conns-per-host` | `64` | Keep-alive connections kept per backend |
+| `-shutdown-timeout` | `30s` | Time allowed to drain on shutdown |
+| `-access-log` | `true` | One log line per request |
+| `-log-format` | `text` | `text` or `json` |
+| `-log-level` | `info` | `debug`, `info`, `warn` or `error` |
+| `-expose-backend-header` | `false` | Add `X-Backend-Server` to responses (debugging only, it reveals internal addresses) |
 
-var backendURLs = []string{
-    "http://localhost:8081",
-    "http://localhost:8082",
-    "http://localhost:8083",
-}
-```
+Nexus refuses to start on an invalid setting and says which one is wrong.
 
-## Project Structure
+## Admin endpoints
 
-```
-nexus-lb/
-├── cmd/
-│   └── nexus/
-│       └── main.go              # Entry point, HTTP server setup
-├── internal/
-│   ├── backend/
-│   │   └── backend.go           # Backend representation & passive health checks
-│   ├── pool/
-│   │   └── pool.go              # Server pool & round-robin logic
-│   └── health/
-│       └── checker.go           # Active health checking
-├── config/
-│   └── config.go                # Configuration (placeholder for Phase 5)
-├── test/
-│   ├── loadtest.go              # Load testing tool
-│   └── README.md                # Load testing documentation
-├── go.mod                       # Go module definition
-└── README.md                    # This file
-```
+These run only when `-admin-listen` is set. Keep that address private.
 
-## Load Testing
+- `GET /healthz` returns `200` with JSON listing each backend and whether it is alive, or `503` when no backend is alive.
+- `GET /metrics` returns Prometheus text format:
+  - `nexus_requests_total{code}`
+  - `nexus_request_duration_seconds` (histogram)
+  - `nexus_upstream_retries_total`
+  - `nexus_backend_ejections_total{backend}`
+  - `nexus_backend_up{backend}`
 
-Nexus includes a built-in load testing tool:
+## Status codes Nexus itself returns
 
-```bash
-# Build the load tester
-cd test
-go build -o loadtest .
+| Code | When |
+|---|---|
+| `502` | Every backend it tried failed |
+| `503` | No backend is alive |
+| `504` | The request deadline ran out |
 
-# Sequential test (20 requests, 100ms delay)
-./loadtest
+Anything else came from a backend.
 
-# Concurrent test (100 requests, 10 workers, 10 req/sec)
-./loadtest -c -n 100 -workers 10 -rate 10
-
-# Stress test (1000 requests, 20 workers, 100 req/sec)
-./loadtest -c -n 1000 -workers 20 -rate 100
-```
-
-See `test/README.md` for detailed load testing documentation.
-
-## How It Works
-
-### Round-Robin Distribution
-
-Nexus uses an atomic counter to ensure even distribution:
-
-```go
-func (s *ServerPool) NextIndex() int {
-    poolSize := len(s.backends)
-    return int(atomic.AddUint64(&s.current, 1) % uint64(poolSize))
-}
-```
-
-### Health Checking
-
-**Active Health Checks** (every 10 seconds):
-- TCP connection probe to each backend
-- Marks backends as UP when they recover
-- Logs status changes
-
-**Passive Health Checks** (instant):
-- Custom HTTP transport intercepts all requests
-- Detects connection errors immediately
-- Marks backend as DOWN on first failure
-- Enables automatic retry with another backend
-
-### Automatic Failover
-
-When a backend fails:
-1. **Passive check** detects error instantly → marks backend DOWN
-2. **Retry logic** attempts up to 3 times with different backends
-3. **Round-robin** skips DOWN backends automatically
-4. **Active check** periodically tests DOWN backends for recovery
-
-## Thread Safety
-
-All operations are thread-safe:
-- **RWMutex** protects backend slice reads/writes
-- **Atomic operations** for counter increments
-- **Per-backend mutex** for status updates
-- **Tested with Go race detector** (`go run -race`)
-
-## Example Output
+## Layout
 
 ```
-2025/11/29 23:00:00 Added backend: http://localhost:8081
-2025/11/29 23:00:00 Added backend: http://localhost:8082
-2025/11/29 23:00:00 Added backend: http://localhost:8083
-2025/11/29 23:00:00 Nexus load balancer starting on port :8000
-2025/11/29 23:00:00 Load balancing across 3 backends
-2025/11/29 23:00:00 Health checker starting (interval: 10s, timeout: 2s)
-2025/11/29 23:00:00 Nexus is ready to accept connections
-
-[2025-11-29 23:00:05] GET / -> http://localhost:8081 (attempt 1)
-[2025-11-29 23:00:05] GET / -> http://localhost:8082 (attempt 1)
-[2025-11-29 23:00:05] GET / -> http://localhost:8083 (attempt 1)
-
-# Backend 8083 goes down...
-[2025-11-29 23:00:10] GET / -> http://localhost:8083 (attempt 1)
-[PASSIVE] Backend http://localhost:8083 failed: connection refused - marking as DOWN
-
-# Subsequent requests skip 8083
-[2025-11-29 23:00:11] GET / -> http://localhost:8081 (attempt 1)
-[2025-11-29 23:00:11] GET / -> http://localhost:8082 (attempt 1)
-
-# Backend 8083 recovers...
-Backend http://localhost:8083 recovered (DOWN -> UP)
-```
-
-## Performance
-
-Load test results (3 backends, 1000 requests):
-```
-Total Requests:      1000
-Successful:          1000 (100.0%)
-Failed:              0 (0.0%)
-Duration:            10.2s
-Requests/sec:        98.36
-
-Backend Distribution:
-  http://localhost:8081          333 (33.3%)
-  http://localhost:8082          334 (33.4%)
-  http://localhost:8083          333 (33.3%)
+cmd/nexus/          entry point: flags, signals, listeners
+cmd/loadtest/       load-testing tool (see cmd/loadtest/README.md)
+internal/config/    flags, environment variables, validation
+internal/app/       wires everything together; servers and shutdown
+internal/proxy/     request handling, retries, error codes, access log
+internal/pool/      round-robin selection and passive ejection
+internal/backend/   one backend: proxy, transport, health state
+internal/health/    active HTTP health checker
+internal/metrics/   Prometheus metrics and the admin handler
 ```
 
 ## Development
 
-### Run with Race Detector
-
 ```bash
-go run -race ./cmd/nexus
+gofmt -l .                       # should print nothing
+go vet ./...
+go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+go test -race ./...
+go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 ```
 
-### Build for Production
+CI runs all of these on every push, plus a Docker build.
+
+## Load testing
 
 ```bash
-go build -ldflags="-s -w" -o nexus ./cmd/nexus
+go run ./cmd/loadtest -url http://localhost:8000 -n 1000 -workers 20
 ```
 
-### Run Tests
+It reports throughput, latency percentiles and status codes. Only 2xx responses count as successes. See [cmd/loadtest/README.md](cmd/loadtest/README.md).
 
-```bash
-go test ./...
-```
+## Limits
 
-## Roadmap
-
-- [x] **Phase 1**: Single-server reverse proxy
-- [x] **Phase 2**: Round-robin load balancing
-- [x] **Phase 3**: Thread safety and logging
-- [x] **Phase 4**: Active & passive health checking
-- [ ] **Phase 5**: Configuration management (YAML/JSON config files)
-- [ ] **Phase 6**: Weighted round-robin
-- [ ] **Phase 7**: Least connections algorithm
-- [ ] **Phase 8**: Session persistence / sticky sessions
-- [ ] **Phase 9**: Metrics and monitoring (Prometheus integration)
-- [ ] **Phase 10**: TLS/HTTPS support
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
+- No TLS termination. Put Nexus behind something that terminates TLS, or on a private network.
+- No rate limiting, request body size limit or connection limit.
+- Round-robin only: no weights, least-connections or sticky sessions.
+- Backends are fixed at startup. Changing them needs a restart.
+- No published benchmark yet.
 
 ## License
 
-MIT License - see LICENSE file for details
-
-## Acknowledgments
-
-Built with:
-- Go standard library (`net/http`, `net/http/httputil`)
-- Atomic operations for thread-safe counters
-- Custom HTTP transport for passive health checking
-
----
-
-**Nexus** - Simple, fast, reliable load balancing in Go 🚀
+MIT. See [LICENSE](LICENSE).
