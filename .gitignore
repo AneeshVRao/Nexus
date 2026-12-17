@@ -28,4 +28,4 @@ Thumbs.db
 # Build artifacts
 /nexus
 /nexus-race
-/test/loadtest
+/loadtest
