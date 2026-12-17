@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -114,5 +115,38 @@ func TestServerTimeoutsComeFromConfig(t *testing.T) {
 	if s.ReadHeaderTimeout != c.ReadHeaderTimeout || s.ReadTimeout != c.ReadTimeout ||
 		s.WriteTimeout != c.WriteTimeout || s.IdleTimeout != c.IdleTimeout || s.MaxHeaderBytes != c.MaxHeaderBytes {
 		t.Fatalf("server limits not applied: %+v", s)
+	}
+}
+
+func TestAdminEndpointsServeHealthAndMetrics(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer up.Close()
+	a, err := New(testConfig(t, up.URL), quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	adm, _ := net.Listen("tcp", "127.0.0.1:0")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx, ln, adm) }()
+	defer func() { cancel(); <-done }()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	resp, err := client.Get("http://" + ln.Addr().String() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	for path, want := range map[string]string{"/healthz": `"status":"ok"`, "/metrics": `nexus_requests_total{code="200"} 1`} {
+		resp, err := client.Get("http://" + adm.Addr().String() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 || !strings.Contains(string(body), want) {
+			t.Errorf("%s = %d %q, want it to contain %q", path, resp.StatusCode, body, want)
+		}
 	}
 }

@@ -10,10 +10,12 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/nexus-lb/nexus/internal/backend"
 	"github.com/nexus-lb/nexus/internal/config"
 	"github.com/nexus-lb/nexus/internal/health"
+	"github.com/nexus-lb/nexus/internal/metrics"
 	"github.com/nexus-lb/nexus/internal/pool"
 	"github.com/nexus-lb/nexus/internal/proxy"
 )
@@ -24,7 +26,9 @@ type App struct {
 	log       *slog.Logger
 	pool      *pool.ServerPool
 	checker   *health.Checker
+	metrics   *metrics.Metrics
 	server    *http.Server
+	admin     *http.Server
 	transport *http.Transport
 }
 
@@ -44,7 +48,7 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		bs = append(bs, b)
 	}
 	p := pool.New(bs, pool.Options{FailureThreshold: cfg.FailureThreshold, MaxEjectionPercent: cfg.MaxEjectionPercent})
-	a := &App{cfg: cfg, log: log, pool: p, transport: tr}
+	a := &App{cfg: cfg, log: log, pool: p, transport: tr, metrics: metrics.New(p)}
 	a.checker = health.New(p, health.Options{
 		Interval: cfg.HealthInterval,
 		Timeout:  cfg.HealthTimeout,
@@ -59,7 +63,17 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		ExposeBackendHeader: cfg.ExposeBackendHeader,
 		AccessLog:           cfg.AccessLog,
 		Logger:              log,
+		Observer:            a.metrics,
 	})
+	errLog := slog.NewLogLogger(log.Handler(), slog.LevelWarn)
+	a.admin = &http.Server{
+		Handler:           metrics.AdminHandler(p, a.metrics),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		ErrorLog:          errLog,
+	}
 	a.server = &http.Server{
 		Handler:           lb,
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
@@ -67,7 +81,7 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		WriteTimeout:      cfg.WriteTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
 		MaxHeaderBytes:    cfg.MaxHeaderBytes,
-		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+		ErrorLog:          errLog,
 	}
 	return a, nil
 }
@@ -83,6 +97,10 @@ func (a *App) Run(ctx context.Context, ln net.Listener, adminLn net.Listener) er
 
 	errc := make(chan error, 2)
 	go func() { errc <- serve(a.server, ln) }()
+	if adminLn != nil {
+		go func() { errc <- serve(a.admin, adminLn) }()
+		a.log.Info("admin endpoints ready", "addr", adminLn.Addr().String(), "paths", "/healthz /metrics")
+	}
 	a.log.Info("nexus ready", "addr", ln.Addr().String(), "backends", a.pool.Size())
 
 	var serveErr error
@@ -96,6 +114,10 @@ func (a *App) Run(ctx context.Context, ln net.Listener, adminLn net.Listener) er
 	defer cancel()
 	shutdownErr := a.server.Shutdown(shutdownCtx)
 	a.checker.Stop()
+	if adminLn != nil {
+		// Admin goes last so /healthz and /metrics stay up while draining.
+		shutdownErr = errors.Join(shutdownErr, a.admin.Shutdown(shutdownCtx))
+	}
 	a.transport.CloseIdleConnections()
 	if shutdownErr != nil {
 		shutdownErr = fmt.Errorf("shutdown: %w", shutdownErr)
