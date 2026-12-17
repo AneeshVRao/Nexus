@@ -33,6 +33,9 @@ type Options struct {
 	Logger *slog.Logger
 	// Observer, if set, is told about requests, retries and ejections.
 	Observer Observer
+	// RetryBudget, if set, caps retries to a share of recent traffic.
+	// Nil allows every retry max-attempts permits.
+	RetryBudget *RetryBudget
 }
 
 // Observer receives events for metrics. Implementations must be safe for
@@ -40,6 +43,7 @@ type Options struct {
 type Observer interface {
 	ObserveRequest(status int, d time.Duration)
 	ObserveRetry()
+	ObserveRetryRefused()
 	ObserveEjection(b *backend.Backend)
 }
 
@@ -99,6 +103,9 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 	}
 	retryable := isRetryable(r)
+	if lb.opts.RetryBudget != nil {
+		lb.opts.RetryBudget.request()
+	}
 	tried := make(map[*backend.Backend]bool, lb.opts.MaxAttempts)
 
 	var (
@@ -179,7 +186,14 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		lb.reportFailure(peer, a.Err)
 		lb.pool.Done(peer, elapsed, true)
 		retry := !rec.started && retryable && ctx.Err() == nil && attempts < lb.opts.MaxAttempts
-		lb.log.Warn("upstream attempt failed", "method", r.Method, "path", r.URL.Path, "backend", peer.URL.String(), "attempt", attempts, "retrying", retry, "err", a.Err)
+		refused := retry && lb.opts.RetryBudget != nil && !lb.opts.RetryBudget.tryRetry()
+		if refused {
+			retry = false
+			if lb.opts.Observer != nil {
+				lb.opts.Observer.ObserveRetryRefused()
+			}
+		}
+		lb.log.Warn("upstream attempt failed", "method", r.Method, "path", r.URL.Path, "backend", peer.URL.String(), "attempt", attempts, "retrying", retry, "retry_budget_spent", refused, "err", a.Err)
 		if !retry {
 			break
 		}

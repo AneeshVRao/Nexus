@@ -192,3 +192,32 @@ func TestEveryAlgorithmServesTraffic(t *testing.T) {
 		})
 	}
 }
+
+func TestRetryBudgetComesFromConfig(t *testing.T) {
+	// Passes health probes but drops every real request, so the first
+	// attempt fails at the transport level and would normally be retried.
+	flaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			return
+		}
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer flaky.Close()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }))
+	defer up.Close()
+	c := testConfig(t, flaky.URL, up.URL)
+	c.HealthPath = "/healthz"
+	c.RetryBudgetPercent, c.RetryBudgetMinPerSecond = 0, 0
+	base, _, _ := start(t, c)
+	resp, err := http.Get(base + "/") // round-robin starts at the flaky backend
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502: a zero budget allows no retry", resp.StatusCode)
+	}
+}

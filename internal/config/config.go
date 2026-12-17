@@ -42,6 +42,9 @@ type Config struct {
 	MaxEjectionPercent int
 	MaxAttempts        int
 
+	RetryBudgetPercent      int
+	RetryBudgetMinPerSecond int
+
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
@@ -156,6 +159,9 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("%s must be at least 1, got %d", name, v))
 		}
 	}
+	if c.RetryBudgetPercent < 0 || c.RetryBudgetMinPerSecond < 0 {
+		errs = append(errs, fmt.Errorf("retry-budget-percent and retry-budget-min-per-second must not be negative, got %d and %d", c.RetryBudgetPercent, c.RetryBudgetMinPerSecond))
+	}
 	if c.MaxEjectionPercent < 1 || c.MaxEjectionPercent > 100 {
 		errs = append(errs, fmt.Errorf("max-ejection-percent must be 1-100, got %d", c.MaxEjectionPercent))
 	}
@@ -226,6 +232,8 @@ func newFlagSet(c *Config, backends *string) *flag.FlagSet {
 	fs.IntVar(&c.FailureThreshold, "failure-threshold", 3, "consecutive failed requests before passive ejection")
 	fs.IntVar(&c.MaxEjectionPercent, "max-ejection-percent", 50, "most of the pool passive failures may eject (1-100)")
 	fs.IntVar(&c.MaxAttempts, "max-attempts", 3, "backends one idempotent request may try")
+	fs.IntVar(&c.RetryBudgetPercent, "retry-budget-percent", 20, "retries allowed as a percentage of requests over the last 10s")
+	fs.IntVar(&c.RetryBudgetMinPerSecond, "retry-budget-min-per-second", 10, "retries per second always allowed, so failover works under light traffic")
 
 	fs.DurationVar(&c.ReadHeaderTimeout, "read-header-timeout", 5*time.Second, "time allowed to read request headers")
 	fs.DurationVar(&c.ReadTimeout, "read-timeout", 30*time.Second, "time allowed to read a whole request (0 disables)")

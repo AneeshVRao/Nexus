@@ -70,6 +70,7 @@ func New(cfg *config.Config, log *slog.Logger) (*App, error) {
 		AccessLog:           cfg.AccessLog,
 		Logger:              log,
 		Observer:            a.metrics,
+		RetryBudget:         proxy.NewRetryBudget(cfg.RetryBudgetPercent, cfg.RetryBudgetMinPerSecond),
 	})
 	errLog := slog.NewLogLogger(log.Handler(), slog.LevelWarn)
 	a.admin = &http.Server{

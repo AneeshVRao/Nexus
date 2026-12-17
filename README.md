@@ -9,7 +9,7 @@ It is a learning project with real tests, not a replacement for NGINX, HAProxy o
 - **Balancing algorithms** chosen with `-lb-algorithm`: `round-robin` (default), `weighted-round-robin` (smooth, NGINX-style; give a backend `;weight=N`), `least-requests`, and `p2c-ewma` (power of two choices over a peak-sensitive latency average, as in Finagle and Linkerd).
 - **Active health checks:** an HTTP `GET` to a configurable path on every backend. A 2xx or 3xx passes. A backend goes down after `health-fall` failed probes in a row and comes back after `health-rise` good ones, so one slow probe doesn't flap it. Probes run concurrently, and the first round finishes before Nexus starts serving.
 - **Passive ejection:** a backend that fails `failure-threshold` requests in a row (connection error, timeout, or a 502/503/504 from it) is taken out of rotation until health checks bring it back. Ordinary application errors such as 500 or 501 do not count, and neither do clients that disconnect. Passive ejection never removes more than `max-ejection-percent` of the pool, and never the last healthy backend.
-- **Retries:** when a backend can't be reached or doesn't start its response within `upstream-header-timeout`, a `GET`, `HEAD` or `OPTIONS` request without a body is retried on a different backend, up to `max-attempts` backends in total. Other methods are never retried, because the backend may already have acted on them. A response the backend did send, even a 502 or 503, is passed to the client as is. An endpoint that is always slower than `upstream-header-timeout` is tried on several backends and counts against each, so set that timeout above your slowest legitimate response.
+- **Retries:** when a backend can't be reached or doesn't start its response within `upstream-header-timeout`, a `GET`, `HEAD` or `OPTIONS` request without a body is retried on a different backend, up to `max-attempts` backends in total. A retry budget caps retries at `retry-budget-percent` of the last 10 seconds of requests plus `retry-budget-min-per-second`, so a failing pool is not hit with several times its normal load. Other methods are never retried, because the backend may already have acted on them. A response the backend did send, even a 502 or 503, is passed to the client as is. An endpoint that is always slower than `upstream-header-timeout` is tried on several backends and counts against each, so set that timeout above your slowest legitimate response.
 - **Timeouts everywhere:** client header, body, write and idle timeouts; a per-request deadline; backend connect and response-header timeouts. A backend that accepts connections but never answers is ejected after `failure-threshold` timed-out requests (or `health-fall` failed probes), and each of those GETs is retried elsewhere.
 - **Forwarding headers you can trust:** client-supplied `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded` are removed. Nexus sets fresh `X-Forwarded-*` headers from the real connection (it does not add `Forwarded`). The original `Host` header is passed to the backend.
 - **WebSockets and other upgrades** are proxied, and the upgraded connection is not cut off by `request-timeout`. `CONNECT` is refused with 405, and a malformed `Upgrade` header with 400, before any backend is involved.
@@ -72,6 +72,8 @@ Every setting is a command-line flag and also an environment variable: `-health-
 | `-failure-threshold` | `3` | Failed requests in a row before passive ejection |
 | `-max-ejection-percent` | `50` | Most of the pool passive ejection may remove |
 | `-max-attempts` | `3` | Backends one idempotent request may try |
+| `-retry-budget-percent` | `20` | Retries allowed as a share of requests over the last 10 seconds |
+| `-retry-budget-min-per-second` | `10` | Retries per second always allowed, so failover still works under light traffic |
 | `-request-timeout` | `60s` | Deadline for one proxied request, retries included |
 | `-read-header-timeout` | `5s` | Time a client has to send its headers |
 | `-read-timeout` | `30s` | Time a client has to send the whole request |
@@ -98,6 +100,7 @@ These run only when `-admin-listen` is set. Keep that address private.
   - `nexus_requests_total{code}`
   - `nexus_request_duration_seconds` (histogram)
   - `nexus_upstream_retries_total`
+  - `nexus_retries_refused_total` (retries the retry budget did not allow)
   - `nexus_backend_ejections_total{backend}`
   - `nexus_backend_up{backend}`
   - `nexus_backend_inflight{backend}` (with `least-requests` and `p2c-ewma`)

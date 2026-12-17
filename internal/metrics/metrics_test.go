@@ -160,3 +160,14 @@ func TestRoundRobinPoolHasNoPickerGauges(t *testing.T) {
 		t.Error("round-robin tracks no in-flight counts; the gauge must be absent")
 	}
 }
+
+func TestRetriesRefusedAreCounted(t *testing.T) {
+	p, _ := testPool(t)
+	m := New(p)
+	m.ObserveRetryRefused()
+	m.ObserveRetryRefused()
+	_, body := scrape(t, AdminHandler(p, m), "/metrics")
+	if !strings.Contains(body, "nexus_retries_refused_total 2") {
+		t.Fatalf("metrics missing refused retries:\n%s", body)
+	}
+}

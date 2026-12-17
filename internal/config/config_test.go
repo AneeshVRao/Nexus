@@ -131,3 +131,15 @@ func TestLBAlgorithm(t *testing.T) {
 		t.Fatalf("err = %v, want one naming lb-algorithm", err)
 	}
 }
+
+func TestRetryBudgetSettings(t *testing.T) {
+	c, err := Load(nil, env(nil))
+	if err != nil || c.RetryBudgetPercent != 20 || c.RetryBudgetMinPerSecond != 10 {
+		t.Fatalf("defaults = %d%%, %d/s (err %v), want 20%%, 10/s", c.RetryBudgetPercent, c.RetryBudgetMinPerSecond, err)
+	}
+	for _, args := range [][]string{{"-retry-budget-percent", "-1"}, {"-retry-budget-min-per-second", "-5"}} {
+		if _, err := Load(args, env(nil)); err == nil || !strings.Contains(err.Error(), "retry-budget") {
+			t.Errorf("%v: err = %v, want one naming the retry-budget setting", args, err)
+		}
+	}
+}

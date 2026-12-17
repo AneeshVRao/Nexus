@@ -30,6 +30,7 @@ type Metrics struct {
 	mu         sync.Mutex
 	byCode     map[int]uint64
 	retries    uint64
+	refused    uint64
 	ejections  map[string]uint64
 	bucketHits []uint64 // cumulative counts per bucket are computed at scrape
 	durSum     float64
@@ -73,6 +74,13 @@ func (m *Metrics) ObserveRetry() {
 	m.mu.Unlock()
 }
 
+// ObserveRetryRefused records a retry the retry budget did not allow.
+func (m *Metrics) ObserveRetryRefused() {
+	m.mu.Lock()
+	m.refused++
+	m.mu.Unlock()
+}
+
 // ObserveEjection records a passive ejection of b.
 func (m *Metrics) ObserveEjection(b *backend.Backend) {
 	m.mu.Lock()
@@ -103,7 +111,7 @@ func (m *Metrics) Write(w io.Writer) error {
 		ejCounts[i] = m.ejections[b]
 	}
 	hits := append([]uint64(nil), m.bucketHits...)
-	sum, count, retries := m.durSum, m.durCount, m.retries
+	sum, count, retries, refused := m.durSum, m.durCount, m.retries, m.refused
 	m.mu.Unlock()
 
 	fmt.Fprintln(&buf, "# HELP nexus_requests_total Client requests by response status (499 = client closed).")
@@ -124,6 +132,9 @@ func (m *Metrics) Write(w io.Writer) error {
 	fmt.Fprintln(&buf, "# HELP nexus_upstream_retries_total Requests re-sent to another backend after a failed attempt.")
 	fmt.Fprintln(&buf, "# TYPE nexus_upstream_retries_total counter")
 	fmt.Fprintf(&buf, "nexus_upstream_retries_total %d\n", retries)
+	fmt.Fprintln(&buf, "# HELP nexus_retries_refused_total Retries the retry budget did not allow.")
+	fmt.Fprintln(&buf, "# TYPE nexus_retries_refused_total counter")
+	fmt.Fprintf(&buf, "nexus_retries_refused_total %d\n", refused)
 	fmt.Fprintln(&buf, "# HELP nexus_backend_ejections_total Passive ejections after consecutive failed requests.")
 	fmt.Fprintln(&buf, "# TYPE nexus_backend_ejections_total counter")
 	for i, b := range ejected {
