@@ -49,6 +49,10 @@ jobs:
           fi
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 

@@ -91,6 +91,19 @@ Every setting is a command-line flag and also an environment variable: `-health-
 
 Nexus refuses to start on an invalid setting and says which one is wrong.
 
+## Balancing algorithms
+
+Pick one with `-lb-algorithm`. All four skip backends that are down or ejected.
+
+| Algorithm | How it picks | Good for |
+|---|---|---|
+| `round-robin` (default) | Each backend in turn. | Identical backends that stay healthy. |
+| `weighted-round-robin` | In turn, in proportion to each backend's `;weight=N`, spread out evenly (the smooth variant NGINX uses). | Backends of different sizes, known in advance. |
+| `least-requests` | The backend with the fewest requests in flight; ties broken at random. | Requests that vary a lot in how long they take. |
+| `p2c-ewma` | Two backends at random, then the one with the lower latency estimate × (requests in flight + 1). The estimate jumps to a slow sample and fades over about 10 s, as in Finagle and Linkerd. | Pools where a backend can turn slow. Ignores weights. |
+
+`docs/benchmarks.md` compares them with `cmd/nexuslab`. In short: with one backend answering in 100 ms, `p2c-ewma` kept p99 at 10 ms and served 4.9 times the requests of round-robin, whose p99 was 102 ms; with healthy backends all four were within noise of each other. Round-robin stays the default so existing setups behave the same; switch with `-lb-algorithm p2c-ewma`.
+
 ## Admin endpoints
 
 These run only when `-admin-listen` is set. Keep that address private.
@@ -123,7 +136,11 @@ Anything else came from a backend.
 ```
 cmd/nexus/          entry point: flags, signals, listeners
 cmd/loadtest/       load-testing tool (see cmd/loadtest/README.md)
+cmd/chaosbackend/   test backend that can be slow, fail or hang on demand
+cmd/nexuslab/       compares the balancing algorithms under failure
 internal/loadgen/   the load generator behind cmd/loadtest and the lab
+internal/chaos/     the misbehaving backend behind cmd/chaosbackend
+internal/lab/       scenarios and runner behind cmd/nexuslab
 internal/config/    flags, environment variables, validation
 internal/app/       wires everything together; servers and shutdown
 internal/proxy/     request handling, retries, error codes, access log
@@ -164,6 +181,8 @@ One measurement, to show the effect of the keep-alive pool size and not as a gen
 | 64 (now the default) | 15,000 to 16,100 req/s | 3.7 ms | 11.4 ms |
 
 Every request returned 200 in all six runs. Real numbers depend on your backends and network.
+
+For how the balancing algorithms compare when a backend is slow, flaky or hung, see [docs/benchmarks.md](docs/benchmarks.md). To run the comparison yourself: `go run ./cmd/nexuslab`.
 
 ## Limits
 
