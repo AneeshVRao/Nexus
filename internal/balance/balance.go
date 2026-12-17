@@ -51,7 +51,8 @@ type Options struct {
 const DefaultDecay = 10 * time.Second
 
 var constructors = map[string]func([]*backend.Backend, Options) Picker{
-	"round-robin": func([]*backend.Backend, Options) Picker { return &roundRobin{} },
+	"round-robin":          func([]*backend.Backend, Options) Picker { return &roundRobin{} },
+	"weighted-round-robin": newWeightedRoundRobin,
 }
 
 // Names lists the algorithm names New accepts, sorted.
