@@ -1,8 +1,9 @@
-package main
+package loadgen
 
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -110,5 +111,19 @@ func TestReportReturnsWriterError(t *testing.T) {
 	var s Summary
 	if err := s.Report(failingWriter{}, time.Second); !errors.Is(err, errTest) {
 		t.Fatalf("Report error = %v, want %v", err, errTest)
+	}
+}
+
+func TestRunRecordsElapsed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+	}))
+	defer srv.Close()
+	s, err := Run(Config{URL: srv.URL, Requests: 2, Workers: 1, Timeout: time.Second}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Elapsed < 40*time.Millisecond || s.Elapsed > 2*time.Second {
+		t.Fatalf("Elapsed = %v, want about 40ms", s.Elapsed)
 	}
 }

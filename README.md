@@ -123,6 +123,7 @@ Anything else came from a backend.
 ```
 cmd/nexus/          entry point: flags, signals, listeners
 cmd/loadtest/       load-testing tool (see cmd/loadtest/README.md)
+internal/loadgen/   the load generator behind cmd/loadtest and the lab
 internal/config/    flags, environment variables, validation
 internal/app/       wires everything together; servers and shutdown
 internal/proxy/     request handling, retries, error codes, access log
