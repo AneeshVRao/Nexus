@@ -8,14 +8,35 @@ permissions:
   contents: read
 
 jobs:
+  # Tests run on the oldest Go that go.mod allows and on the latest release.
   test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go: [go.mod, stable]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ matrix.go == 'go.mod' && 'go.mod' || '' }}
+          go-version: ${{ matrix.go == 'stable' && 'stable' || '' }}
+      - run: go version
+      - name: go vet
+        run: go vet ./...
+      - name: tests (race detector)
+        run: go test -race -count=1 ./...
+      - name: build
+        run: go build ./cmd/...
+
+  # Linters and the vulnerability check need a current toolchain.
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
-
+          go-version: stable
       - name: gofmt
         run: |
           unformatted=$(gofmt -l .)
@@ -24,21 +45,10 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
-
-      - name: go vet
-        run: go vet ./...
-
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
-
-      - name: tests (race detector)
-        run: go test -race -count=1 ./...
-
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-
-      - name: build
-        run: go build ./cmd/...
 
   docker:
     runs-on: ubuntu-latest
