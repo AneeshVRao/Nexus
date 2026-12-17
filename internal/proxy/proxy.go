@@ -109,10 +109,12 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		lastErr = a.Err
 		lb.reportFailure(peer, a.Err)
-		if rec.started || !retryable || ctx.Err() != nil {
+		retry := !rec.started && retryable && ctx.Err() == nil && attempts < lb.opts.MaxAttempts
+		lb.log.Warn("upstream attempt failed", "method", r.Method, "path", r.URL.Path, "backend", peer.URL.String(), "attempt", attempts, "retrying", retry, "err", a.Err)
+		if !retry {
 			break
 		}
-		if lb.opts.Observer != nil && attempts < lb.opts.MaxAttempts {
+		if lb.opts.Observer != nil {
 			lb.opts.Observer.ObserveRetry()
 		}
 	}
@@ -128,9 +130,6 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Del("X-Backend-Server")
 		http.Error(rec, http.StatusText(code), code)
-	}
-	if lastErr != nil {
-		lb.log.Warn("upstream error", "method", r.Method, "path", r.URL.Path, "backend", urlOf(lastPeer), "err", lastErr)
 	}
 	lb.finish(r, rec.status, lastPeer, attempts, start)
 }

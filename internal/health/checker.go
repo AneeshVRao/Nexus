@@ -85,13 +85,16 @@ func New(p *pool.ServerPool, opts Options) *Checker {
 	}
 }
 
-// Start runs one round immediately, then one every Interval, until Stop.
+// Start runs a first round before returning, so a backend that is already
+// down never receives traffic. In that round one failed probe is enough
+// (the state is unknown, not "alive"). Further rounds run every Interval
+// until Stop.
 func (c *Checker) Start() {
 	c.opts.Logger.Info("health checker starting", "interval", c.opts.Interval, "timeout", c.opts.Timeout, "path", c.opts.Path, "fall", c.opts.Fall, "rise", c.opts.Rise)
+	c.check(c.ctx, 1)
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		c.CheckOnce(c.ctx)
 		t := time.NewTicker(c.opts.Interval)
 		defer t.Stop()
 		for {
@@ -119,7 +122,9 @@ func (c *Checker) Stop() {
 }
 
 // CheckOnce probes every backend in parallel and applies the results.
-func (c *Checker) CheckOnce(ctx context.Context) {
+func (c *Checker) CheckOnce(ctx context.Context) { c.check(ctx, c.opts.Fall) }
+
+func (c *Checker) check(ctx context.Context, fall int) {
 	var wg sync.WaitGroup
 	for _, b := range c.pool.Backends() {
 		wg.Add(1)
@@ -129,7 +134,7 @@ func (c *Checker) CheckOnce(ctx context.Context) {
 			if ctx.Err() != nil {
 				return // shutting down; a cancelled probe says nothing
 			}
-			alive, changed := b.RecordProbe(ok, c.opts.Fall, c.opts.Rise)
+			alive, changed := b.RecordProbe(ok, fall, c.opts.Rise)
 			if !changed {
 				return
 			}

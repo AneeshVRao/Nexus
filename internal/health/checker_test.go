@@ -133,13 +133,30 @@ func TestProbesRunConcurrently(t *testing.T) {
 }
 
 func TestStopIsIdempotentAndPromptDuringProbe(t *testing.T) {
-	c, _ := newChecker(t, []string{blackHole(t)}, Options{Fall: 1, Rise: 1, Timeout: 5 * time.Second, Interval: 10 * time.Millisecond})
+	var calls atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			return // the startup probe passes
+		}
+		<-r.Context().Done() // later probes hang until cancelled
+	}))
+	defer s.Close()
+	c, _ := newChecker(t, []string{s.URL}, Options{Fall: 1, Rise: 1, Timeout: 5 * time.Second, Interval: 10 * time.Millisecond})
 	c.Start()
-	time.Sleep(50 * time.Millisecond) // let a probe get stuck on the black hole
+	time.Sleep(100 * time.Millisecond) // let a probe get stuck
 	start := time.Now()
 	c.Stop()
 	c.Stop()
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("Stop took %v; it should cancel in-flight probes", d)
+	}
+}
+
+func TestStartDecidesInitialStateBeforeReturning(t *testing.T) {
+	c, bs := newChecker(t, []string{blackHole(t)}, Options{Fall: 3, Rise: 2, Timeout: 100 * time.Millisecond})
+	c.Start()
+	defer c.Stop()
+	if bs[0].IsAlive() {
+		t.Fatal("a backend failing its first probe should be out of rotation before traffic starts, whatever Fall is")
 	}
 }
