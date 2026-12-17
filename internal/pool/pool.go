@@ -1,12 +1,14 @@
-// Package pool selects backends round-robin and decides when passive
-// failures may take a backend out of rotation.
+// Package pool decides which backends are eligible for a request, hands the
+// choice among them to a balance.Picker, and decides when passive failures
+// may take a backend out of rotation.
 package pool
 
 import (
 	"sync"
-	"sync/atomic"
+	"time"
 
 	"github.com/AneeshVRao/Nexus/internal/backend"
+	"github.com/AneeshVRao/Nexus/internal/balance"
 )
 
 // Options tune passive ejection. Zero values use the defaults.
@@ -18,6 +20,8 @@ type Options struct {
 	// eject (1-100). Default 50. The last alive backend is never ejected
 	// passively, whatever this value is.
 	MaxEjectionPercent int
+	// Picker chooses among eligible backends. Default round-robin.
+	Picker balance.Picker
 }
 
 const (
@@ -29,7 +33,6 @@ const (
 type ServerPool struct {
 	backends []*backend.Backend
 	opts     Options
-	next     atomic.Uint64
 	ejectMu  sync.Mutex // serialises ejection decisions so the cap holds
 }
 
@@ -40,6 +43,9 @@ func New(backends []*backend.Backend, opts Options) *ServerPool {
 	}
 	if opts.MaxEjectionPercent <= 0 || opts.MaxEjectionPercent > 100 {
 		opts.MaxEjectionPercent = defaultMaxEjectionPercent
+	}
+	if opts.Picker == nil {
+		opts.Picker, _ = balance.New("round-robin", backends, balance.Options{})
 	}
 	return &ServerPool{backends: append([]*backend.Backend(nil), backends...), opts: opts}
 }
@@ -52,22 +58,22 @@ func (s *ServerPool) Backends() []*backend.Backend {
 // Size returns the number of backends.
 func (s *ServerPool) Size() int { return len(s.backends) }
 
-// NextPeer returns the next alive backend in round-robin order, skipping
-// any backend in exclude. It returns nil if none is eligible.
+// NextPeer asks the picker for an alive backend that is not in exclude. It
+// returns nil if none is eligible. Every non-nil result must be followed by
+// one call to Done.
 func (s *ServerPool) NextPeer(exclude map[*backend.Backend]bool) *backend.Backend {
-	n := uint64(len(s.backends))
-	if n == 0 {
-		return nil
-	}
-	start := (s.next.Add(1) - 1) % n
-	for i := uint64(0); i < n; i++ {
-		b := s.backends[(start+i)%n]
-		if b.IsAlive() && !exclude[b] {
-			return b
-		}
-	}
-	return nil
+	return s.opts.Picker.Pick(s.backends, func(b *backend.Backend) bool {
+		return b.IsAlive() && !exclude[b]
+	})
 }
+
+// Done tells the picker that an attempt on b has ended; see balance.Picker.
+func (s *ServerPool) Done(b *backend.Backend, d time.Duration, failed bool) {
+	s.opts.Picker.Done(b, d, failed)
+}
+
+// Picker returns the pool's picker.
+func (s *ServerPool) Picker() balance.Picker { return s.opts.Picker }
 
 // ReportSuccess records a successful request to b.
 func (s *ServerPool) ReportSuccess(b *backend.Backend) { b.RecordSuccess() }

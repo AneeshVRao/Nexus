@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/AneeshVRao/Nexus/internal/backend"
 )
@@ -131,5 +132,44 @@ func TestDefaultOptions(t *testing.T) {
 	}
 	if !p.ReportFailure(bs[0]) {
 		t.Fatal("default threshold 3 should eject on third failure")
+	}
+}
+
+type recordingPicker struct {
+	mu    sync.Mutex
+	picks int
+	done  []time.Duration
+	fails []bool
+}
+
+func (r *recordingPicker) Pick(all []*backend.Backend, eligible func(*backend.Backend) bool) *backend.Backend {
+	r.mu.Lock()
+	r.picks++
+	r.mu.Unlock()
+	for i := len(all) - 1; i >= 0; i-- {
+		if eligible(all[i]) {
+			return all[i]
+		}
+	}
+	return nil
+}
+
+func (r *recordingPicker) Done(_ *backend.Backend, d time.Duration, failed bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.done = append(r.done, d)
+	r.fails = append(r.fails, failed)
+}
+
+func TestPoolDelegatesToPickerAndFiltersEligibility(t *testing.T) {
+	rp := &recordingPicker{}
+	p, bs := newPool(t, 3, Options{Picker: rp})
+	bs[2].Eject()
+	if got := p.NextPeer(map[*backend.Backend]bool{bs[1]: true}); got != bs[0] {
+		t.Fatalf("got %v, want the only eligible backend", got)
+	}
+	p.Done(bs[0], 5*time.Millisecond, true)
+	if rp.picks != 1 || len(rp.done) != 1 || rp.done[0] != 5*time.Millisecond || !rp.fails[0] {
+		t.Fatalf("picker saw picks=%d done=%v fails=%v", rp.picks, rp.done, rp.fails)
 	}
 }

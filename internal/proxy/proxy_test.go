@@ -518,3 +518,109 @@ func TestBackendDyingMidResponseIsLoggedAndCounted(t *testing.T) {
 		t.Fatalf("ReverseProxy's error log is not routed to the structured logger: %q", logs)
 	}
 }
+
+// --- picker feedback ---------------------------------------------------------
+
+type outcome struct {
+	b      *backend.Backend
+	d      time.Duration
+	failed bool
+}
+
+type feedbackPicker struct {
+	mu   sync.Mutex
+	next uint64
+	got  []outcome
+}
+
+func (f *feedbackPicker) Pick(all []*backend.Backend, eligible func(*backend.Backend) bool) *backend.Backend {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := 0; i < len(all); i++ {
+		b := all[(int(f.next)+i)%len(all)]
+		if eligible(b) {
+			f.next++
+			return b
+		}
+	}
+	return nil
+}
+
+func (f *feedbackPicker) Done(b *backend.Backend, d time.Duration, failed bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.got = append(f.got, outcome{b, d, failed})
+}
+
+func (f *feedbackPicker) outcomes() []outcome {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]outcome(nil), f.got...)
+}
+
+func TestEveryAttemptIsReportedToThePicker(t *testing.T) {
+	fp := &feedbackPicker{}
+	f := newFixture(t, []string{refusedURL(t), statusServer(t, http.StatusBadGateway).URL, okServer(t, "ok").URL},
+		pool.Options{Picker: fp, FailureThreshold: 100}, Options{MaxAttempts: 3})
+	resp := do(t, http.DefaultClient, "GET", f.lb.URL, nil)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want the second backend's 502 (no retry after a response)", resp.StatusCode)
+	}
+	resp = do(t, http.DefaultClient, "GET", f.lb.URL, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 from the third backend", resp.StatusCode)
+	}
+	got := fp.outcomes()
+	want := []struct {
+		b      *backend.Backend
+		failed bool
+	}{{f.backends[0], true}, {f.backends[1], true}, {f.backends[2], false}}
+	if len(got) != len(want) {
+		t.Fatalf("outcomes = %+v, want %d", got, len(want))
+	}
+	for i, w := range want {
+		if got[i].b != w.b || got[i].failed != w.failed || got[i].d < 0 {
+			t.Errorf("outcome %d = %+v, want backend %s failed=%v with a latency sample", i, got[i], w.b.URL, w.failed)
+		}
+	}
+}
+
+func TestClientLeavingReportsNoLatencySample(t *testing.T) {
+	fp := &feedbackPicker{}
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(slow.Close)
+	f := newFixture(t, []string{slow.URL}, pool.Options{Picker: fp}, Options{MaxAttempts: 1})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", f.lb.URL, nil)
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		_ = resp.Body.Close()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(fp.outcomes()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := fp.outcomes()
+	if len(got) != 1 || got[0].d >= 0 || got[0].failed {
+		t.Fatalf("outcomes = %+v, want one release with no sample and not failed", got)
+	}
+}
+
+func TestAbortedResponseIsReportedToThePickerAsFailed(t *testing.T) {
+	fp := &feedbackPicker{}
+	f := newFixture(t, []string{abortingServer(t).URL}, pool.Options{Picker: fp}, Options{})
+	if resp, err := f.lb.Client().Get(f.lb.URL); err == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(fp.outcomes()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := fp.outcomes()
+	if len(got) != 1 || !got[0].failed || got[0].d >= 0 {
+		t.Fatalf("outcomes = %+v, want one failed release with no latency sample", got)
+	}
+}

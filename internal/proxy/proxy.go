@@ -105,11 +105,15 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		lastErr  error
 		lastPeer *backend.Backend
 		attempts int
+		inFlight *backend.Backend // picked, Done not yet reported
 	)
 	// ReverseProxy panics with http.ErrAbortHandler when a response breaks
 	// after it has started. Log and count it, then let net/http handle it.
 	defer func() {
 		if v := recover(); v != nil {
+			if inFlight != nil {
+				lb.pool.Done(inFlight, noSample, v == http.ErrAbortHandler && r.Context().Err() == nil)
+			}
 			if v == http.ErrAbortHandler && lastPeer != nil {
 				if r.Context().Err() == nil {
 					lb.reportFailure(lastPeer, errors.New("response aborted mid-body"))
@@ -134,14 +138,23 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		var a backend.Attempt
+		attemptStart := time.Now()
+		inFlight = peer
 		peer.Proxy.ServeHTTP(rec, r.WithContext(backend.WithAttempt(ctx, &a)))
+		inFlight = nil
+		elapsed := time.Since(attemptStart)
 
 		if a.Err == nil {
-			if isGatewayStatus(a.Status) {
+			failed := isGatewayStatus(a.Status)
+			if failed {
 				lb.reportFailure(peer, errors.New(http.StatusText(a.Status)))
 			} else {
 				lb.pool.ReportSuccess(peer)
 			}
+			if a.Status == http.StatusSwitchingProtocols {
+				elapsed = noSample // a connection's lifetime is not a latency
+			}
+			lb.pool.Done(peer, elapsed, failed)
 			status := rec.status
 			if status == 0 && a.Status == http.StatusSwitchingProtocols {
 				status = a.Status
@@ -151,17 +164,20 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if r.Context().Err() != nil {
 			// The client went away. That says nothing about the backend.
+			lb.pool.Done(peer, noSample, false)
 			lb.finish(r, statusClientClosed, peer, attempts, start)
 			return
 		}
 		lastErr = a.Err
 		if !a.Upstream {
+			lb.pool.Done(peer, noSample, false)
 			// The request failed before reaching the backend, so the
 			// backend is not to blame and another one would fail the same way.
 			lb.log.Warn("request failed before reaching a backend", "method", r.Method, "path", r.URL.Path, "err", a.Err)
 			break
 		}
 		lb.reportFailure(peer, a.Err)
+		lb.pool.Done(peer, elapsed, true)
 		retry := !rec.started && retryable && ctx.Err() == nil && attempts < lb.opts.MaxAttempts
 		lb.log.Warn("upstream attempt failed", "method", r.Method, "path", r.URL.Path, "backend", peer.URL.String(), "attempt", attempts, "retrying", retry, "err", a.Err)
 		if !retry {
@@ -186,6 +202,9 @@ func (lb *Balancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	lb.finish(r, rec.status, lastPeer, attempts, start)
 }
+
+// noSample tells the picker an attempt ended without a usable latency.
+const noSample = time.Duration(-1)
 
 // statusClientClosed is logged (never sent) when the client disconnects,
 // following the nginx convention.
